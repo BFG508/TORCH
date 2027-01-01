@@ -1,38 +1,14 @@
 # Python
 __pycache__/
-*.py[cod]
-*.pyo
-*.pyd
-.pytest_cache/
 *.egg-info/
-.eggs/
-dist/
 build/
 .venv/
-env/
 
-# MATLAB
+# Rust
+target/
+
+# MATLAB editor backups
 *.asv
-*.autosave
-slprj/
 
-# Generated outputs
+# Generated results
 out/
-
-# Local tooling and credentials
-.agents/
-.codex/
-.aws/
-.env
-.env.*
-!.env.example
-
-# Local environments, coverage and editor/OS files
-venv/
-.coverage
-htmlcov/
-.ruff_cache/
-.vscode/
-.idea/
-.DS_Store
-Thumbs.db

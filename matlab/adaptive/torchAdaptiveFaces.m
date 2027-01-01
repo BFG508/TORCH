@@ -1,29 +1,70 @@
-function [L,R,gl,gr,ql,qr] = torchAdaptiveFaces(M,U,Q,c,reconstruct)
-[P,g]=torchAdaptivePrimitive(U,Q,c);L=P(:,max(M.left,1));R=P(:,max(M.right,1));gl=g(max(M.left,1));gr=g(max(M.right,1));
-ql=Q(:,max(M.left,1));qr=Q(:,max(M.right,1));
-for k=1:c.dimension
-    for side=[-1,1]
-        mask=M.directions==k&M.sides==side;if ~any(mask),continue;end
-        face=c.face_boundaries{2*k-(side==-1)};
-        if side==-1,[L(:,mask),gl(mask),ql(:,mask)]=torchBoundaryGhost(R(:,mask),gr(mask),qr(:,mask),face,k,side,c.reactive);
-        else,[R(:,mask),gr(mask),qr(:,mask)]=torchBoundaryGhost(L(:,mask),gl(mask),ql(:,mask),face,k,side,c.reactive);end
-    end
+function [L, R, gl, gr, ql, qr] = torchAdaptiveFaces(M, U, Q, c, reconstruct)
+%TORCHADAPTIVEFACES Primitive states on both sides of every subface.
+g = torchGas(Q, c);
+P = torchPrimitive(U, g);
+left = max(M.left, 1);
+right = max(M.right, 1);
+L = P(:, left);
+R = P(:, right);
+ql = Q(:, left);
+qr = Q(:, right);
+gl = g;
+gr = g;
+if c.reactive
+    gl = g(left);
+    gr = g(right);
 end
-if reconstruct&&c.amr.order==2
-    gradient=torchAdaptiveGradient(M,P,L,R);
-    for side=1:2
-        ids=M.left;offset=M.offset_left;target=L;if side==2,ids=M.right;offset=M.offset_right;target=R;end
-        mask=ids>0;ix=ids(mask);
-        for v=1:size(U,1),change=zeros(sum(mask),1);for a=1:c.dimension,change=change+offset(mask,a).*gradient(ix,a,v);end;target(v,mask)=target(v,mask)+change';end
-        if side==1,L=target;else,R=target;end
-    end
-    for k=1:c.dimension
-        for side=[-1,1]
-            face=c.face_boundaries{2*k-(side==-1)};if ~strcmp(face.type,'wall'),continue;end
-            mask=M.directions==k&M.sides==side;
-            if side==-1,L(:,mask)=R(:,mask);L(k+1,mask)=-L(k+1,mask);gl(mask)=gr(mask);
-            else,R(:,mask)=L(:,mask);R(k+1,mask)=-R(k+1,mask);gr(mask)=gl(mask);end
+walls = {};
+for k = 1:c.dimension
+    r = M.ranges{k};
+    for side = [-1, 1]
+        ids = r(M.sides(r) == side);
+        if isempty(ids)
+            continue;
+        end
+        face = c.face_boundaries{2*k-1 + (side == 1)};
+        if side == -1
+            [L(:, ids), g, ql(:, ids)] = exterior(R, gr, qr, ids);
+            if c.reactive
+                gl(ids) = g;
+            end
+        else
+            [R(:, ids), g, qr(:, ids)] = exterior(L, gl, ql, ids);
+            if c.reactive
+                gr(ids) = g;
+            end
+        end
+        if strcmp(face.type, 'wall')
+            walls{end+1} = {k, side, ids}; %#ok<AGROW>
         end
     end
 end
+if ~reconstruct || c.amr.order == 1
+    return;
+end
+[~, dL, dR] = torchAdaptiveGradient(M, P, L, R);
+L = L + dL;
+R = R + dR;
+% A wall reflects the reconstructed interior state, so mass, energy and
+% species fluxes vanish exactly even on fine wall faces.
+for w = 1:numel(walls)
+    [k, side, ids] = walls{w}{:};
+    if side == -1
+        L(:, ids) = R(:, ids);
+        L(k+1, ids) = -L(k+1, ids);
+    else
+        R(:, ids) = L(:, ids);
+        R(k+1, ids) = -R(k+1, ids);
+    end
+end
+
+    function [P, g, q] = exterior(states, gammas, fractions, ids)
+        if isscalar(gammas)
+            gammas = repmat(gammas, 1, numel(ids));
+        else
+            gammas = gammas(ids);
+        end
+        [P, g, q] = torchBoundaryGhost(states(:, ids), gammas, ...
+            fractions(:, ids), face, k, side, c);
+    end
 end

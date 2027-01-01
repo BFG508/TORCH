@@ -1,45 +1,66 @@
 function testSession
-% HDF5 restart and output contracts. Requires MATLAB's native HDF5 support.
-addpath(fileparts(fileparts(mfilename('fullpath'))));
-setupTorch;
-folder=tempname;mkdir(folder);cleanup=onCleanup(@()rmdir(folder,'s'));
-for dim=1:3
-    for reactive=[false,true]
-        counts=[12,6,4];counts=counts(1:dim);shape=counts(end:-1:1);
-        P=ones([dim+2,shape]);indices=repmat({':'},1,dim+1);indices{1}=2:dim+1;P(indices{:})=.2;
-        t_end=.08;
-        if reactive,indices{1}=dim+2;P(indices{:})=1e6;t_end=1e-4;end
-        s=torchCreateSession(P,ones(1,dim),'t_end',t_end,'reactive',reactive,'boundaries',repmat({'Periodic'},1,dim));
-        full=torchRunSession(s);
-        checkpoint=fullfile(folder,'checkpoint.h5');prefix=fullfile(folder,'history');
-        s=torchRunSession(s,'step_limit',2,'checkpoint',checkpoint,'checkpoint_every',1,'output_prefix',prefix,'output_every',2);
-        assert(s.time<t_end,'Pause did not leave a resumable state');
-        resumed=torchReadCheckpoint(checkpoint);resumed=torchRunSession(resumed,'output_prefix',prefix,'output_every',2);
-        assert(isequal(resumed.state,full.state),'Restart changed conservative state');
-        assert(isequal(resumed.lam,full.lam),'Restart changed composition');
-        assert(isequal(resumed.boundary_integral,full.boundary_integral) && isequal(resumed.source_integral,full.source_integral),'Restart changed balances');
-        assert(resumed.time==full.time && resumed.steps==full.steps,'Restart changed integration sequence');
-        torchWriteVTK(fullfile(folder,'state.vtr'),resumed);
-        torchWriteXDMF(fullfile(folder,'state.xdmf'),resumed);
-        snapshot=torchReadCheckpoint(fullfile(folder,'state.h5'));assert(isequal(snapshot.state,full.state),'Snapshot not restartable');
-        manifest=jsondecode(fileread([prefix '.series.json']));assert(manifest.frames(end).step==full.steps,'Temporal series lacks final state');
-        for k=2:numel(manifest.frames),assert(manifest.frames(k).time>manifest.frames(k-1).time,'Repeated/nonmonotone frame time');end
-        rejected=false;try,torchWriteSeries(prefix,torchCreateSession(P,ones(1,dim),'t_end',t_end));catch,rejected=true;end
-        assert(rejected,'Series overwrite by another run accepted');
-        delete([prefix '.series.json']);delete([prefix '.pvd']);delete([prefix '.xdmf']);
+%TESTSESSION Time integration, metric equilibria and validation.
+geometries = {'cartesian', 'cylindrical', 'annular', 'spherical'};
+for d = 1:3
+    for geometry = geometries
+        spec = torchGuiModel('defaults', d, geometry{1});
+        counts = [8, 6, 5];
+        spec.counts = counts(1:d);
+        % Each preset and template of every geometry starts physical.
+        for name = torchGuiModel('presets', d, geometry{1})
+            spec.preset = name{1};
+            s = torchCaseSession(torchGuiModel('case', spec));
+            assert(torchPhysicalState(torchFlatState(s)));
+        end
+        % A uniform gas at rest stays at rest up to roundoff.
+        spec.preset = 'uniform';
+        spec.t_end = 1;
+        s = torchCaseSession(torchGuiModel('case', spec));
+        r = torchRunSession(s, 'step_limit', 5);
+        U = torchFlatState(r);
+        assert(max(max(abs(U(2:end-1, :)))) < 1e-7 * 101325, ...
+            '%dD %s: gas at rest moves', d, geometry{1});
+        assert(r.steps == 5 && balance(r) < 1e-12);
     end
 end
-% Earlier schema-2 / solver-1.2 files retain their saved state and balances.
-legacy=fullfile(folder,'legacy12.h5');torchWriteCheckpoint(legacy,s);
-bytes=h5read(legacy,'/metadata');text=native2unicode(bytes(:)','UTF-8');
-assert(contains(text,'"solver_version":"1.4"'),'Missing current solver family');
-text=strrep(text,'"solver_version":"1.4"','"solver_version":"1.2"');h5write(legacy,'/metadata',uint8(unicode2native(text,'UTF-8'))');
-loaded=torchReadCheckpoint(legacy);assert(isequal(loaded.state,s.state),'Legacy family changed saved state');
-assert(isequal(loaded.boundary_integral,s.boundary_integral),'Legacy family changed balances');
-torchWriteCheckpoint(legacy,loaded);bytes=h5read(legacy,'/metadata');meta=jsondecode(native2unicode(bytes(:)','UTF-8'));assert(strcmp(meta.solver_version,'1.4'),'Legacy family was not upgraded');
-% Unknown format version and corrupt state must fail before integration.
-s=torchCreateSession([ones(1,8);zeros(1,8);ones(1,8)],1,'t_end',.01);
-path=fullfile(folder,'invalid.h5');torchWriteCheckpoint(path,s);h5write(path,'/state/rho',zeros(8,1));
-rejected=false;try,torchReadCheckpoint(path);catch,rejected=true;end;assert(rejected,'Corrupt checkpoint accepted');
-fprintf('ALL MATLAB CHECKPOINT, RESTART AND TEMPORAL OUTPUT CHECKS PASSED!\n');
+
+% Pausing at any step repeats the uninterrupted run exactly.
+for model = {'arrhenius', 'znd'}
+    s = torchPresetSession('rde_chamber_2d', [10, 8], ...
+        'kinetic_model', model{1});
+    a = torchRunSession(s, 'step_limit', 6);
+    b = torchRunSession(torchRunSession(s, 'step_limit', 2), 'step_limit', 4);
+    assert(isequal(a, b));
+    assert(balance(a) < 1e-12);
+end
+s = torchRunSession(torchPresetSession('sod_standard', 40));
+assert(s.time == s.config.t_end && abs(balance(s)) < 1e-12);
+
+% Closed walls conserve mass and energy up to roundoff.
+s = torchRunSession(torchPresetSession('explosion_2d', [12, 12], ...
+    't_end', 0.05, 'boundaries', {'wall', 'wall'}));
+assert(all(abs(s.boundary_integral([1, end])) < 1e-15));
+
+% Thrust of a uniform jet through its exit plane.
+P = repmat([2; 0; 50; 2e5], 1, 4 * 5);
+s = torchCreateSession(reshape(P, [4, 5, 4]), [3, 1], 't_end', 1);
+assert(abs(torchExitThrust(s, 'y_max', 1e5) / (3 * (5000 + 1e5)) - 1) < 1e-12);
+
+% Invalid input is rejected before any computation.
+make = @(varargin) torchCreateSession(ones(3, 8), 1, varargin{:});
+throws(@() make(), 't_end');
+throws(@() make('t_end', 1, 'limiter', 'none'), 'limiter');
+throws(@() make('t_end', 1, 'cfl', 2), 'cfl');
+throws(@() make('t_end', 1, 'beta_init', 1), 'composition');
+throws(@() make('t_end', 1, 'boundaries', {'open'}), 'boundary');
+throws(@() torchPreset('sod'), 'Unknown preset');
+throws(@() torchCaseSession(struct('preset', 'sod_standard', 'cfd', 1)), ...
+    'Unknown case keys');
+throws(@() torchCaseSession(struct('cells', 10)), 'exactly one');
+limited = make('t_end', 1, 'max_steps', 2);
+throws(@() torchRunSession(limited), 'maximum steps');
+end
+
+function value = balance(s)
+value = max(abs(torchBalanceResidual(s)) ./ max(abs(s.initial_integral), 1));
 end

@@ -1,0 +1,27 @@
+<!doctype html>
+<!-- Render from the repository root (needs the Inter Display font):
+     google-chrome --headless=new --hide-scrollbars --window-size=1280,640 \
+       --screenshot=.github/assets/social-preview.png .github/assets/social-preview.html
+     ring.png is the pressure of a detonation computed with TORCH on an annular grid. -->
+<meta charset="utf-8">
+<title>TORCH social preview</title>
+<style>
+  * { margin: 0; box-sizing: border-box; }
+  body { position: relative; width: 1280px; height: 640px; overflow: hidden; background: #17110f; color: #f7efe6; font-family: "Inter Display", Inter, sans-serif; }
+  .ring { position: absolute; left: 664px; top: 28px; width: 584px; }
+  .text { position: absolute; left: 80px; top: 112px; }
+  .logo { display: block; width: 120px; margin: 0 0 26px -2px; }
+  h1 { font-size: 118px; font-weight: 800; line-height: 1; letter-spacing: .01em; }
+  .name { margin: 16px 0 22px; font-size: 25px; line-height: 1.4; color: #b9a79b; }
+  .name b { color: #ff8a3c; }
+  .tagline { font-size: 31px; font-weight: 600; }
+  .detail { margin-top: 12px; font-size: 21px; color: #a08f84; }
+</style>
+<img class="ring" src="ring.png" alt="">
+<div class="text">
+  <img class="logo" src="../../brand/logo.svg" alt="">
+  <h1>TORCH</h1>
+  <p class="name"><b>T</b>ransient <b>O</b>mni-dimensional <b>R</b>eactive<br><b>C</b>omputational <b>H</b>ydrodynamics</p>
+  <p class="tagline">Reactive gas dynamics in 1D, 2D and 3D</p>
+  <p class="detail">Python, MATLAB and Rust. Conservative, adaptive, restartable.</p>
+</div>

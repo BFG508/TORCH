@@ -1,0 +1,167 @@
+{
+  "format": "TORCH mixtures",
+  "version": 1,
+  "units": "SI",
+  "notes": [
+    "One premixed gas burns from a reactant to a product; both are ideal gases with constant heat-capacity ratios.",
+    "heat_release [J/kg of mixture] is effective: with the product properties it reproduces the equilibrium detonation speed and pressure.",
+    "Rate = pre_exponential [1/s] * (p/reference_pressure)^pressure_exponent * exp(-activation_energy/(R*T)), energies in J/mol, fitted to ignition delays behind shocks within 15% of the ideal speed and half to twice the initial pressure.",
+    "The two-step model burns at exothermic_factor times that rate after induction.",
+    "The fits hold for detonations near 1 atm and 298 K. Use fixtures/calibrate.py for other mixtures or initial states."
+  ],
+  "mixtures": [
+    {
+      "id": "h2_o2",
+      "title": "Hydrogen-oxygen",
+      "description": "Stoichiometric 2 H2 + O2.",
+      "chemistry": {
+        "heat_release": 14958000.0,
+        "gamma_reactant": 1.4016,
+        "gamma_product": 1.1286,
+        "molar_mass_reactant": 12.01,
+        "molar_mass_product": 14.507,
+        "pre_exponential": 7021600000.0,
+        "activation_energy": 122670.0,
+        "pressure_exponent": 0.37755,
+        "reference_pressure": 101325.0,
+        "exothermic_factor": 6.1985
+      },
+      "reference": {
+        "source": "Cantera 3.2, h2o2.yaml, equilibrium at 101325 Pa and 298.15 K",
+        "speed": 2837.0,
+        "pressure": 1903800.0,
+        "temperature": 3679.5,
+        "shocked_temperature": 1764.6,
+        "induction_time": 9.0769e-08,
+        "largest_fit_factor": 4.1821
+      }
+    },
+    {
+      "id": "h2_air",
+      "title": "Hydrogen-air",
+      "description": "Stoichiometric 2 H2 + O2 + 3.76 N2.",
+      "chemistry": {
+        "heat_release": 5529100.0,
+        "gamma_reactant": 1.401,
+        "gamma_product": 1.1635,
+        "molar_mass_reactant": 20.912,
+        "molar_mass_product": 23.913,
+        "pre_exponential": 435320000000.0,
+        "activation_energy": 172350.0,
+        "pressure_exponent": 0.043562,
+        "reference_pressure": 101325.0,
+        "exothermic_factor": 6.8084
+      },
+      "reference": {
+        "source": "Cantera 3.2, gri30.yaml, equilibrium at 101325 Pa and 298.15 K",
+        "speed": 1969.3,
+        "pressure": 1578900.0,
+        "temperature": 2944.5,
+        "shocked_temperature": 1530.4,
+        "induction_time": 6.2968e-07,
+        "largest_fit_factor": 5.9203
+      }
+    },
+    {
+      "id": "ch4_o2",
+      "title": "Methane-oxygen",
+      "description": "Stoichiometric CH4 + 2 O2.",
+      "chemistry": {
+        "heat_release": 10337000.0,
+        "gamma_reactant": 1.3589,
+        "gamma_product": 1.1307,
+        "molar_mass_reactant": 26.68,
+        "molar_mass_product": 21.064,
+        "pre_exponential": 114420000.0,
+        "activation_energy": 169350.0,
+        "pressure_exponent": 0.87713,
+        "reference_pressure": 101325.0,
+        "exothermic_factor": 72.387
+      },
+      "reference": {
+        "source": "Cantera 3.2, gri30.yaml, equilibrium at 101325 Pa and 298.15 K",
+        "speed": 2390.7,
+        "pressure": 2972600.0,
+        "temperature": 3724.3,
+        "shocked_temperature": 1882.2,
+        "induction_time": 5.962e-07,
+        "largest_fit_factor": 1.1017
+      }
+    },
+    {
+      "id": "c2h4_o2",
+      "title": "Ethylene-oxygen",
+      "description": "Stoichiometric C2H4 + 3 O2.",
+      "chemistry": {
+        "heat_release": 9532500.0,
+        "gamma_reactant": 1.3402,
+        "gamma_product": 1.1387,
+        "molar_mass_reactant": 31.012,
+        "molar_mass_product": 22.674,
+        "pre_exponential": 689140000.0,
+        "activation_energy": 148600.0,
+        "pressure_exponent": 0.56554,
+        "reference_pressure": 101325.0,
+        "exothermic_factor": 20.459
+      },
+      "reference": {
+        "source": "Cantera 3.2, gri30.yaml, equilibrium at 101325 Pa and 298.15 K",
+        "speed": 2373.9,
+        "pressure": 3387400.0,
+        "temperature": 3935.2,
+        "shocked_temperature": 2036.5,
+        "induction_time": 6.8493e-08,
+        "largest_fit_factor": 1.7412
+      }
+    },
+    {
+      "id": "c2h4_air",
+      "title": "Ethylene-air",
+      "description": "Stoichiometric C2H4 + 3 O2 + 11.28 N2.",
+      "chemistry": {
+        "heat_release": 4806500.0,
+        "gamma_reactant": 1.3828,
+        "gamma_product": 1.1611,
+        "molar_mass_reactant": 28.799,
+        "molar_mass_product": 27.929,
+        "pre_exponential": 191670000000.0,
+        "activation_energy": 204310.0,
+        "pressure_exponent": 0.1875,
+        "reference_pressure": 101325.0,
+        "exothermic_factor": 12.62
+      },
+      "reference": {
+        "source": "Cantera 3.2, gri30.yaml, equilibrium at 101325 Pa and 298.15 K",
+        "speed": 1824.1,
+        "pressure": 1859200.0,
+        "temperature": 2924.2,
+        "shocked_temperature": 1591.6,
+        "induction_time": 1.7757e-06,
+        "largest_fit_factor": 4.1792
+      }
+    },
+    {
+      "id": "ideal",
+      "title": "Dimensionless one-gamma gas",
+      "description": "Stable benchmark detonation with q = 50, E = 10 and gamma = 1.2 in units of the fresh pressure, density and half-reaction length. T equals p/rho.",
+      "chemistry": {
+        "heat_release": 50.0,
+        "gamma_reactant": 1.2,
+        "gamma_product": 1.2,
+        "molar_mass_reactant": 8314.462618,
+        "molar_mass_product": 8314.462618,
+        "pre_exponential": 3.6406903,
+        "activation_energy": 83.14462618,
+        "pressure_exponent": 0.0,
+        "reference_pressure": 1.0,
+        "exothermic_factor": 1.0
+      },
+      "reference": {
+        "source": "Closed-form Chapman-Jouguet solution",
+        "speed": 6.80947,
+        "pressure": 21.531,
+        "temperature": 11.9975
+      }
+    }
+  ]
+}

@@ -1,0 +1,43 @@
+[package]
+name = "torch-cfd"
+version = "3.0.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Reactive finite-volume CFD in 1D, 2D and 3D"
+license-file = "../LICENSE"
+repository = "https://github.com/BFG508/TORCH"
+
+[lib]
+name = "torch_cfd"
+
+[[bin]]
+name = "torch-rs"
+path = "src/main.rs"
+
+[features]
+default = ["gui"]
+gui = ["dep:eframe", "dep:rfd"]
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "wayland", "x11"], optional = true }
+epaint_default_fonts = "0.38"
+hdf5-pure = { version = "0.49", default-features = false, features = ["std", "deflate"] }
+rayon = "1"
+resvg = { version = "0.51", default-features = false, features = ["fontdb"] }
+rfd = { version = "0.18", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+
+[profile.dev]
+opt-level = 2
+debug = "line-tables-only"
+incremental = false
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"

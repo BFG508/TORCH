@@ -175,31 +175,38 @@ class Metrics:
             raise ValueError("Invalid cell volumes")
 
     def source(self, primitive):
-        c = self.config
-        dim, g = c["dimension"], c.get("geometry", "cartesian")
-        out = np.zeros_like(primitive)
-        if g == "cartesian":
-            return out
-        rho, p = primitive[0], primitive[-1]
-        radial = self.divergence[0]
-        out[1] = p * radial
-        if g == "spherical":
-            invr = radial / 2
-            out[1] += rho * np.sum(primitive[2:-1] ** 2, axis=0) * invr
-            if dim >= 2:
-                cotr = self.divergence[1]
-                out[2] = p * cotr - rho * primitive[1] * primitive[2] * invr
-                if dim == 3:
-                    out[2] += rho * primitive[3] ** 2 * cotr
-                    out[3] = (
-                        -rho
-                        * primitive[3]
-                        * (primitive[1] * invr + primitive[2] * cotr)
-                    )
-        elif dim >= 2 and not (g == "cylindrical" and dim == 2):
-            out[1] += rho * primitive[2] ** 2 * radial
-            out[2] = -rho * primitive[1] * primitive[2] * radial
-        return out
+        return metric_source(self.config, primitive, self.divergence)
+
+
+def metric_source(c, primitive, divergence):
+    """Pressure and inertial sources of curved local bases, or ``None``
+    on Cartesian grids. ``divergence`` holds the discrete divergence of
+    each coordinate unit vector, which keeps uniform rest balanced.
+    """
+    dim, g = c["dimension"], c["geometry"]
+    if g == "cartesian":
+        return None
+    out = np.zeros_like(primitive)
+    rho, p = primitive[0], primitive[-1]
+    radial = divergence[0]
+    out[1] = p * radial
+    if g == "spherical":
+        invr = radial / 2
+        out[1] += rho * np.sum(primitive[2:-1] ** 2, axis=0) * invr
+        if dim >= 2:
+            cotr = divergence[1]
+            out[2] = p * cotr - rho * primitive[1] * primitive[2] * invr
+            if dim == 3:
+                out[2] += rho * primitive[3] ** 2 * cotr
+                out[3] = (
+                    -rho
+                    * primitive[3]
+                    * (primitive[1] * invr + primitive[2] * cotr)
+                )
+    elif dim >= 2 and not (g == "cylindrical" and dim == 2):
+        out[1] += rho * primitive[2] ** 2 * radial
+        out[2] = -rho * primitive[1] * primitive[2] * radial
+    return out
 
 
 def map_points(c, points):

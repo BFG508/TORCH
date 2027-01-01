@@ -1,61 +1,83 @@
-function torchWriteSeries(prefix,s,formats)
-% Append one frame on disk. A manifest tracks metadata, never solution arrays.
-if nargin<3,formats={'vtk','xdmf'};end
-assert(iscell(formats) && ~isempty(formats) && all(ismember(formats,{'vtk','xdmf'})),'Unsupported output formats');
-extension='.vtr';if isfield(s.config,'geometry') && ~strcmp(s.config.geometry,'cartesian'),extension='.vts';end
-if isfield(s,'mesh'),extension='.vtu';end
-manifest=[prefix '.series.json'];
-if exist(manifest,'file')
-    data=jsondecode(fileread(manifest));
-    assert(strcmp(data.run_id,s.run_id) && isequal(data.formats(:),formats(:)),'Output prefix belongs to another run or formats');
-    keys=fieldnames(s.config);
-    for k=1:numel(keys)
-        key=keys{k};if any(strcmp(key,{'t_end','max_steps'})),continue;end
-        a=data.config.(key);b=s.config.(key);
-        if strcmp(key,'face_boundaries'),a=torchBoundaryFaces(s.config,a);b=torchBoundaryFaces(s.config,b);end
-        if isnumeric(a) || iscell(a),a=a(:);b=b(:);end
-        assert(isequal(a,b),'Output series configuration mismatch');
-    end
-    frames=data.frames;
-    if ~isempty(frames)
-        assert(frames(end).time<=s.time,'Series is ahead of checkpoint; choose a new prefix');
-        if frames(end).time==s.time
-            assert(frames(end).step==s.steps,'Duplicate time at a different step');
-            if isfield(s,'mesh'),assert(frames(end).mesh_revision==s.mesh_revision,'Mesh changed at this time; choose a new prefix');end
-            return;
-        end
-    end
-else
-    data=struct('schema_version',1,'run_id',s.run_id,'formats',{formats},'config',s.config,'frames',[]);frames=[];
+function torchWriteSeries(prefix, s, formats)
+%TORCHWRITESERIES Append one immutable frame to a temporal output series.
+%   Writes <prefix>_<step> files, ParaView collections (.pvd, .xdmf) and the
+%   manifest <prefix>.series.json, which holds metadata only. A series
+%   belongs to one run and continues after a restart.
+if nargin < 3
+    formats = {'vtk', 'xdmf'};
 end
-[parent,name]=fileparts(prefix);stem=sprintf('%s_%08d',name,s.steps);path=fullfile(parent,stem);
-if any(strcmp(formats,'vtk')),torchWriteVTK([path extension],s);end
-if any(strcmp(formats,'xdmf')),torchWriteCheckpoint([path '.h5'],s,true);end
-snapshot=torchSessionData(s);frame=struct('time',s.time,'step',s.steps,'stem',stem,'fields',{fieldnames(snapshot.fields)});
-if isfield(s,'mesh'),frame.cell_count=size(s.mesh.keys,1);frame.mesh_revision=s.mesh_revision;end
-if isempty(frames),frames=frame;else,frames(end+1)=frame;end
-data.frames=frames;
-if any(strcmp(formats,'vtk'))
-    text='<?xml version="1.0"?><VTKFile type="Collection" version="1.0" byte_order="LittleEndian"><Collection>';
-    for k=1:numel(frames)
-        filename=strrep(strrep([frames(k).stem extension],'&','&amp;'),'"','&quot;');
-        text=[text,sprintf('<DataSet timestep="%.17g" group="" part="0" file="%s"/>',frames(k).time,filename)]; %#ok<AGROW>
+assert(iscell(formats) && ~isempty(formats) ...
+    && all(ismember(formats, {'vtk', 'xdmf'})), ...
+    'Formats must be vtk and/or xdmf');
+formats = formats(:)';
+adaptive = isfield(s, 'mesh');
+extension = '.vtr';
+if adaptive
+    extension = '.vtu';
+elseif ~strcmp(s.config.geometry, 'cartesian')
+    extension = '.vts';
+end
+manifest = [prefix '.series.json'];
+frames = [];
+if exist(manifest, 'file')
+    data = jsondecode(fileread(manifest));
+    recorded = data.formats(:)';
+    assert(data.schema_version == 1 && strcmp(data.run_id, s.run_id) ...
+        && isequal(recorded, formats), ...
+        'Output prefix belongs to another run or format selection');
+    saved = torchValidateConfig(torchUpgradeConfig(data.config, adaptive));
+    current = torchValidateConfig(s.config);
+    for key = {'t_end', 'max_steps'}
+        saved.(key{1}) = current.(key{1});
     end
-    torchAtomicText([prefix '.pvd'],[text,'</Collection></VTKFile>']);
+    assert(isequal(saved, current), 'Output series configuration mismatch');
+    frames = data.frames;
 end
-if any(strcmp(formats,'xdmf'))
-    text='<?xml version="1.0"?><Xdmf Version="3.0"><Domain><Grid Name="TORCH" GridType="Collection" CollectionType="Temporal">';
-    for k=1:numel(frames)
-        if isfield(s,'mesh'),grid=torchXDMFGrid([frames(k).stem '.h5'],frames(k).time,s.config,frames(k).fields,frames(k).cell_count);
-        else,grid=torchXDMFGrid([frames(k).stem '.h5'],frames(k).time,s.config,frames(k).fields);end
-        text=[text,grid]; %#ok<AGROW>
+if ~isempty(frames)
+    last = frames(end);
+    assert(last.time <= s.time, ...
+        'Series is ahead of checkpoint; choose a new output prefix');
+    if last.time == s.time
+        assert(last.step == s.steps, ...
+            'Duplicate series time at a different step');
+        assert(~adaptive || last.mesh_revision == s.mesh_revision, ...
+            'Topology changed at recorded time; choose a new prefix');
+        return;
     end
-    torchAtomicText([prefix '.xdmf'],[text,'</Grid></Domain></Xdmf>']);
 end
-% jsonencode scalar structs as an array too: frames is always a JSON list.
-encoded=jsonencode(data);
-if numel(frames)==1
-    encoded=strrep(encoded,['"frames":' jsonencode(frames)],['"frames":[' jsonencode(frames) ']']);
+[parent, name] = fileparts([prefix '.x']);
+stem = sprintf('%s_%08d', name, s.steps);
+if any(strcmp(formats, 'vtk'))
+    torchWriteVTK(fullfile(parent, [stem extension]), s);
 end
-torchAtomicText(manifest,encoded);
+if any(strcmp(formats, 'xdmf'))
+    torchWriteCheckpoint(fullfile(parent, [stem '.h5']), s, true);
+end
+data = torchSessionData(s);
+frame = struct('time', s.time, 'step', s.steps, 'stem', stem, ...
+    'fields', {fieldnames(data.fields)});
+if adaptive
+    frame.cell_count = numel(s.mesh.levels);
+    frame.mesh_revision = s.mesh_revision;
+end
+frames = [frames; frame];
+if any(strcmp(formats, 'vtk'))
+    text = cell(1, numel(frames));
+    for k = 1:numel(frames)
+        text{k} = sprintf(['<DataSet timestep="%.17g" group="" part="0" ' ...
+            'file="%s%s"/>'], frames(k).time, ...
+            torchEscapeXML(frames(k).stem), extension);
+    end
+    torchAtomicText([prefix '.pvd'], ['<?xml version="1.0"?>' ...
+        '<VTKFile type="Collection" version="1.0" ' ...
+        'byte_order="LittleEndian"><Collection>', text{:}, ...
+        '</Collection></VTKFile>']);
+end
+if any(strcmp(formats, 'xdmf'))
+    torchWriteXDMF([prefix '.xdmf'], s, frames);
+end
+% A cell keeps "frames" a JSON list even with a single frame.
+torchAtomicText(manifest, jsonencode(struct('schema_version', 1, ...
+    'run_id', s.run_id, 'formats', {formats}, 'config', s.config, ...
+    'frames', {num2cell(frames)})));
 end

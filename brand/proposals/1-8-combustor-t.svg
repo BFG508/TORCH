@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-64 -64 128 128" role="img" aria-label="TORCH">
+  <rect x="-64" y="-64" width="128" height="128" rx="28" fill="#17110f"/>
+  <circle r="45" fill="none" stroke="#3a2620" stroke-width="8"/><path fill="none" stroke="#ff6a2b" stroke-width="8" stroke-linecap="round" d="M-44.32,7.81A45,45 0 0 1 36.86,-25.81"/><circle cx="36.86" cy="-25.81" r="7.5" fill="#f7efe6"/><g transform="translate(0,-14) scale(0.33)"><path fill="#ff6a2b" d="M6,-50C10,-30 32,-20 32,8C32,28 17,42 0,42C-17,42 -32,28 -32,8C-32,-6 -24,-14 -18,-24C-15,-16 -11,-13 -7,-13C-2,-22 -3,-38 6,-50Z"/><path fill="#ffc24d" d="M2,-6C4,4 15,10 15,24C15,34 8,42 0,42C-8,42 -15,34 -15,24C-15,14 -4,8 2,-6Z"/></g><path fill="#f7efe6" d="M-20,2H20V10H5V31H-5V10H-20Z"/>
+</svg>

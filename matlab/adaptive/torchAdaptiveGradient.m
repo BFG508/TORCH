@@ -1,31 +1,51 @@
-function gradient = torchAdaptiveGradient(M,values,left,right)
-% Weighted least squares with a cellwise neighbor-extrema limiter.
-N=size(values,2);nv=size(values,1);d=size(M.centers,2);nf=numel(M.left);difference=(right-left)';
-vector=zeros(N,d,nv);low=values';high=low;
-for side=1:2
-    ids=M.left;neighbor=right;if side==2,ids=M.right;neighbor=left;end
-    mask=ids>0;ix=ids(mask);
-    for v=1:nv
-        low(:,v)=min(low(:,v),accumarray(ix,neighbor(v,mask)',[N,1],@min,Inf));
-        high(:,v)=max(high(:,v),accumarray(ix,neighbor(v,mask)',[N,1],@max,-Inf));
-        for a=1:d
-            contribution=M.weights.*M.displacement(:,a).*difference(:,v);
-            vector(:,a,v)=vector(:,a,v)+accumarray(ix,contribution(mask),[N,1]);
-        end
+function [gradient, dL, dR] = torchAdaptiveGradient(M, values, L, R)
+%TORCHADAPTIVEGRADIENT Least-squares slopes with an extrema limiter.
+%   L and R are the unreconstructed face states of the leaf values. Returns
+%   gradient{direction}(component, leaf) and the reconstructed increments of
+%   the left and right face states.
+[nv, N] = size(values);
+d = size(M.centers, 2);
+hasL = M.left > 0;
+hasR = M.right > 0;
+left = M.left(hasL);
+right = M.right(hasR);
+difference = R - L;
+vector = cell(1, d);
+for a = 1:d
+    vector{a} = (difference .* M.weighted_displacement(:, a)') * M.touching;
+end
+gradient = cell(1, d);
+for a = 1:d
+    gradient{a} = zeros(nv, N);
+    for b = 1:d
+        gradient{a} = gradient{a} + M.inverse(:, a, b)' .* vector{b};
     end
 end
-gradient=zeros(size(vector));
-for a=1:d,for b=1:d,gradient(:,a,:)=gradient(:,a,:)+M.inverse(:,a,b).*vector(:,b,:);end;end
-theta=ones(N,nv);
-for side=1:2
-    ids=M.left;offset=M.offset_left;if side==2,ids=M.right;offset=M.offset_right;end
-    mask=ids>0;ix=ids(mask);
-    for v=1:nv
-        change=zeros(sum(mask),1);for a=1:d,change=change+offset(mask,a).*gradient(ix,a,v);end
-        allowed=high(ix,v)-values(v,ix)';negative=change<0;allowed(negative)=low(ix(negative),v)-values(v,ix(negative))';
-        ratio=ones(size(change));active=abs(change)>1e-14;ratio(active)=allowed(active)./change(active);
-        theta(:,v)=min(theta(:,v),accumarray(ix,max(0,min(1,ratio)),[N,1],@min,1));
-    end
+dL = zeros(size(L));
+dR = dL;
+for a = 1:d
+    dL(:, hasL) = dL(:, hasL) + M.offset_left(hasL, a)' .* gradient{a}(:, left);
+    dR(:, hasR) = dR(:, hasR) + M.offset_right(hasR, a)' ...
+        .* gradient{a}(:, right);
 end
-for v=1:nv,gradient(:,:,v)=gradient(:,:,v).*theta(:,v);end
+theta = ones(nv, N);
+cells = [left; right];
+for v = 1:nv
+    seen = [R(v, hasL)'; L(v, hasR)'];
+    own = values(v, :)';
+    room = [min(accumarray(cells, seen, [N, 1], @min), own) - own, ...
+            max(accumarray(cells, seen, [N, 1], @max), own) - own];
+    change = [dL(v, hasL)'; dR(v, hasR)'];
+    ratio = ones(size(change));
+    up = change > 1e-14;
+    ratio(up) = room(cells(up), 2) ./ change(up);
+    down = change < -1e-14;
+    ratio(down) = room(cells(down), 1) ./ change(down);
+    theta(v, :) = min(1, accumarray(cells, ratio, [N, 1], @min))';
+end
+for a = 1:d
+    gradient{a} = gradient{a} .* theta;
+end
+dL(:, hasL) = dL(:, hasL) .* theta(:, left);
+dR(:, hasR) = dR(:, hasR) .* theta(:, right);
 end

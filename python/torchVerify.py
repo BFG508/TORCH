@@ -12,9 +12,11 @@ def main():
     parser.add_argument(
         "--quick",
         action="store_true",
-        help="Two smaller meshes per case, suitable for CI",
+        help="Two smaller meshes per case",
     )
-    parser.add_argument("--out", default="out/verification.json", type=Path)
+    parser.add_argument(
+        "--out", type=Path, default=Path("out/verification-python.json")
+    )
     args = parser.parse_args()
     report = verification_report(args.quick)
     args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -26,7 +28,7 @@ def main():
             for x in check["observed_density_orders"]
         )
         print(
-            f"{status} {check['kernel']} {check['dimension']}D "
+            f"{status} {check['flux']} {check['dimension']}D "
             f"{check['case']}: density orders {orders}"
         )
     print(f"Report: {args.out}")

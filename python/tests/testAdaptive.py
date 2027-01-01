@@ -22,12 +22,12 @@ if __package__:
 else:
     import _bootstrap
     from testGeometry import example
-from cfdSolver import Simulation, exact_riemann_sod
+from cfdSolver import Simulation, exact_riemann
 from cfdSolver.torchAdaptiveGeometry import LeafMesh, children, settings
 from cfdSolver.torchExecution import Execution
 from cfdSolver.torchIO import TemporalWriter, write_vtk, write_xdmf
-from desktop.export import export_session
-from desktop.view import draw_session, fields, session_plane
+from cfdSolver.torchIO import export_session
+from cfdSolver.torchView import draw_session, fields, session_plane
 
 
 def uniform(dim=1, geometry="cartesian", reactive=False, **options):
@@ -102,7 +102,7 @@ class AdaptiveTests(unittest.TestCase):
                 s = Simulation(p, [1.] * d, t_end=.08).to_adaptive(
                     max_level=1, regrid_every=2)
                 s.run()
-                exact = exact_riemann_sod(s.mesh.centers[:, axis], t=s.time)[0]
+                exact = exact_riemann(s.mesh.centers[:, axis], t=s.time)[0]
                 error = np.sum(abs(s.state[0] - exact) * s.mesh.volumes)
                 self.assertLess(error, .025)
                 self.assertGreater(s.mesh.levels.max(), 0)
@@ -180,18 +180,18 @@ class AdaptiveTests(unittest.TestCase):
         invalid = [
             root[:-1],
             np.vstack((root, root[0])),
-            np.vstack((root, children(tuple(root[0])))),
+            np.vstack((root, children(root[0])[0])),
             root.astype(float),
         ]
         for keys in invalid:
             with self.assertRaises(ValueError):
                 LeafMesh(s.config, keys)
-        keys = np.vstack((root[1:], children(tuple(root[0]))))
+        keys = np.vstack((root[1:], children(root[0])[0]))
         # Refine the interface child again against an
         # unrefined neighboring root.
         fine = keys[(keys[:, 0] == 1) & (keys[:, 1] == 1)][0]
         keys = np.vstack(
-            (keys[~np.all(keys == fine, axis=1)], children(tuple(fine)))
+            (keys[~np.all(keys == fine, axis=1)], children(fine)[0])
         )
         with self.assertRaises(ValueError):
             LeafMesh(s.config, keys)
@@ -208,7 +208,7 @@ class AdaptiveTests(unittest.TestCase):
                 ]
             )
             s = Simulation(
-                p, [1], boundaries=["Periodic"], t_end=0.1
+                p, [1], boundaries=["periodic"], t_end=0.1
             ).to_adaptive(
                 max_level=1,
                 refine_threshold=1,
@@ -392,45 +392,23 @@ class AdaptiveTests(unittest.TestCase):
                 sys.executable,
                 str(Path(_bootstrap.SOURCE_ROOT) / "torchCli.py"),
             ]
-            subprocess.run(
-                command
-                + [
-                    "--adaptive",
-                    "--dim",
-                    "1d",
-                    "--n",
-                    "16",
-                    "--t_corte",
-                    ".04",
-                    "--amr_max_level",
-                    "1",
-                    "--stop_after_steps",
-                    "1",
-                    "--checkpoint",
-                    str(path / "s.h5"),
-                    "--out",
-                    str(path / "a.csv"),
+            for options in (
+                [
+                    "--preset", "sod_standard", "--cells", "16",
+                    "--t-end", ".04", "--adaptive", "--amr-max-level", "1",
+                    "--stop-after-steps", "1",
+                    "--checkpoint", str(path / "s.h5"),
                 ],
-                check=True,
-                capture_output=True,
-            )
-            subprocess.run(
-                command
-                + [
-                    "--restart",
-                    str(path / "s.h5"),
-                    "--workers",
-                    "2",
-                    "--checkpoint",
-                    str(path / "s.h5"),
-                    "--vtk",
-                    str(path / "s.vtu"),
-                    "--out",
-                    str(path / "b.csv"),
+                [
+                    "--restart", str(path / "s.h5"), "--workers", "2",
+                    "--checkpoint", str(path / "s.h5"),
+                    "--vtk", str(path / "s.vtu"),
+                    "--csv", str(path / "b.csv"),
                 ],
-                check=True,
-                capture_output=True,
-            )
+            ):
+                subprocess.run(
+                    command + options, check=True, capture_output=True
+                )
             self.assertTrue(Simulation.load(path / "s.h5").completed)
 
 
@@ -460,8 +438,8 @@ class ParallelTests(unittest.TestCase):
     def test_uniform_serial_parallel_bitwise_all_kernels(self):
         cases = [
             Simulation.preset("sod_standard", [17000], t_end=0.001),
-            Simulation.preset("2d_explosion", [96, 96], t_end=0.01),
-            Simulation.preset("3d_sod_x", [24] * 3, t_end=0.01),
+            Simulation.preset("explosion_2d", [96, 96], t_end=0.01),
+            Simulation.preset("sod_x_3d", [24] * 3, t_end=0.01),
             example(3, "spherical", True),
         ]
         for s in cases:
