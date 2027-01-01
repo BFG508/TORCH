@@ -14,6 +14,7 @@ from matplotlib.colors import Normalize
 from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 
 from .torchGeometry import axes, coordinates, map_points
+from .torchPhysics import temperature
 
 
 @dataclass
@@ -36,7 +37,7 @@ def fields(session):
     if hasattr(session, "mesh"):
         names += ["Refinement level", "Cell volume"]
     if session.lam is not None:
-        names.append("Reactant fraction")
+        names += ["Temperature", "Reactant fraction"]
     if session.beta is not None:
         names.append("Induction fraction")
     return names
@@ -58,6 +59,9 @@ def field_values(session, name):
     if name.startswith("Velocity "):
         direction = coordinates(session.config).index(name[9:])
         return p[direction + 1], name + " [m/s]"
+    if name == "Temperature" and session.lam is not None:
+        c = session.config["chemistry"]
+        return temperature(session.state, session.lam, c), "Temperature [K]"
     if name == "Reactant fraction" and session.lam is not None:
         return session.lam, "Unburned fraction"
     if name == "Induction fraction" and session.beta is not None:

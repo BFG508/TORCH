@@ -3,8 +3,8 @@
 Finite-volume Euler solver for inert and reduced reactive gas dynamics
 in 1D, 2D and 3D on Cartesian, cylindrical, annular and spherical grids,
 with conservative adaptive meshes, restartable HDF5 checkpoints and
-VTK/XDMF output. The MATLAB implementation in ``matlab/`` exposes the
-same features and reads and writes the same files.
+VTK/XDMF output. The MATLAB and Rust implementations have the same
+features and read and write the same files.
 """
 
 __version__ = "3.0.0"
@@ -18,12 +18,23 @@ from .torchAnalysis import (
     riemann_errors,
     riemann_reference,
 )
+from .torchChemistry import (
+    get_mixture,
+    make_chemistry,
+    mixture_gamma,
+    mixture_names,
+)
+from .torchDetonation import (
+    chapman_jouguet,
+    detonation_report,
+    znd_profile,
+)
 from .torchPhysics import (
     FLUXES,
     KINETIC_MODELS,
     LIMITERS,
     conservative,
-    mixture_gamma,
+
     physical_state,
     primitive,
     react,
@@ -45,14 +56,19 @@ __all__ = [
     "KINETIC_MODELS",
     "LIMITERS",
     "TEMPLATES",
+    "chapman_jouguet",
     "conservation_report",
     "conservative",
     "convergence_study",
+    "detonation_report",
     "error_norms",
     "exact_riemann",
     "exit_thrust",
+    "get_mixture",
     "get_preset",
+    "make_chemistry",
     "mixture_gamma",
+    "mixture_names",
     "physical_state",
     "preset_names",
     "preset_primitive",
@@ -62,4 +78,5 @@ __all__ = [
     "riemann_reference",
     "temperature",
     "template_primitive",
+    "znd_profile",
 ]

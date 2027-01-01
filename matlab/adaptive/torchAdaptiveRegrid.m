@@ -2,8 +2,8 @@ function s = torchAdaptiveRegrid(s, refine, coarsen)
 %TORCHADAPTIVEREGRID Conservative refinement and sibling coarsening.
 %   s = torchAdaptiveRegrid(s) adapts by the density/pressure jump indicator.
 %   s = torchAdaptiveRegrid(s, refine, coarsen) refines an explicit leaf mask
-%   and optionally disables coarsening. Meshes stay 2:1 balanced, and the
-%   cell capacity defers a refinement as a whole, never partially.
+%   and optionally disables coarsening. Meshes stay 2:1 balanced. A
+%   refinement that would exceed max_cells is deferred completely.
 if nargin < 3
     coarsen = true;
 end

@@ -15,6 +15,8 @@ struct Patch {
     density: Option<f64>,
     velocity: Option<Vec<f64>>,
     pressure: Option<f64>,
+    /// Reactant mass fraction.
+    reactant: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -56,6 +58,7 @@ pub struct Preset {
     pub limiter: Limiter,
     pub gamma: f64,
     pub reactive: bool,
+    pub mixture: Option<String>,
     /// Has an exact solution as a 1D Riemann problem.
     pub riemann: bool,
     pub boundaries: Value,
@@ -133,6 +136,15 @@ impl Preset {
             }
         }
         Ok(out)
+    }
+
+    /// Initial reactant fraction on the grid of `config`.
+    pub fn reactant(&self, config: &Config) -> Vec<f64> {
+        let value = |x: &[f64; 3]| {
+            let inside = self.regions.iter().filter_map(|r| r.inside(x)?.reactant).next_back();
+            inside.or(self.background.reactant).unwrap_or(1.0)
+        };
+        cell_centers(config).iter().map(value).collect()
     }
 }
 

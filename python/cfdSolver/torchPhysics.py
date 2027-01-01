@@ -1,4 +1,4 @@
-"""Thermodynamics, state conversions and reduced H2/O2 kinetics.
+"""State conversions, temperature and the reaction step.
 
 All functions accept states with any number of spatial axes. Component
 order is ``[rho, rho*u_1, ..., rho*u_d, E]`` for conservative states and
@@ -7,23 +7,18 @@ order is ``[rho, rho*u_1, ..., rho*u_d, E]`` for conservative states and
 
 import numpy as np
 
+from .torchChemistry import (
+    GAS_CONSTANT,
+    heat_capacity,
+    mixture_gamma,
+    reaction_rate,
+)
+
 LIMITERS = ("VanLeer", "Albada", "MINBEE", "Superbee", "Unos")
 FLUXES = ("hllc", "rusanov")
 KINETIC_MODELS = ("arrhenius", "znd")
 
-UNIVERSAL_GAS_CONSTANT = 8314.46  # J/(kmol K), molar masses in kg/kmol
-ARRHENIUS_GAS_CONSTANT = 8.314  # J/(mol K), used with the activation
-HEAT_RELEASE = 1.41584e8  # J/kg of reactant
-ACTIVATION_ENERGY = 17.15 * 4184.0  # J/mol
-PRE_EXPONENTIAL = 1.76e5  # 1/s
-ZND_EXOTHERMIC_FACTOR = 5.0
-MOLAR_MASSES = (2.016, 32.0, 18.016)  # H2, O2, H2O in kg/kmol
 POSITIVITY_FLOOR = 1e-12
-
-
-def mixture_gamma(fraction):
-    """Composition-dependent heat-capacity ratio (4.5-lam)/(3.5-lam)."""
-    return (4.5 - fraction) / (3.5 - fraction)
 
 
 def kinetic_energy(state):
@@ -59,22 +54,40 @@ def physical_state(state):
     )
 
 
-def molar_mass(fraction):
-    """Mixture molar mass [kg/kmol] of 2H2+O2 reactant and H2O."""
-    h2, o2, h2o = MOLAR_MASSES
-    return fraction * (2 / 3) * h2 + fraction * (1 / 3) * o2 + (
-        1 - fraction
-    ) * h2o
-
-
-def temperature(state, fraction):
+def temperature(state, fraction, chemistry):
     """Ideal-gas temperature [K] of a reacting mixture."""
-    gamma = mixture_gamma(fraction)
-    rho = np.maximum(state[0], POSITIVITY_FLOOR)
-    pressure = np.maximum(
-        (gamma - 1) * (state[-1] - kinetic_energy(state)), POSITIVITY_FLOOR
+    internal = np.maximum(state[-1] - kinetic_energy(state), POSITIVITY_FLOOR)
+    return _kelvin(internal, state[0], fraction, chemistry)
+
+
+def _kelvin(internal, rho, fraction, chemistry):
+    capacity = 1000 * GAS_CONSTANT * heat_capacity(fraction, chemistry)
+    return internal / (np.maximum(rho, POSITIVITY_FLOOR) * capacity)
+
+
+def _rate(internal, rho, fraction, chemistry):
+    internal = np.maximum(internal, POSITIVITY_FLOOR)
+    pressure = (mixture_gamma(fraction, chemistry) - 1) * internal
+    return reaction_rate(
+        _kelvin(internal, rho, fraction, chemistry), pressure, chemistry
     )
-    return pressure * molar_mass(fraction) / (rho * UNIVERSAL_GAS_CONSTANT)
+
+
+def reaction_step(state, fraction, induction, chemistry):
+    """Largest step that keeps the fastest fraction change below
+    ``reaction_cfl``; infinite when that limit is off.
+    """
+    if chemistry["reaction_cfl"] == 0:
+        return np.inf
+    internal = state[-1] - kinetic_energy(state)
+    rate = _rate(internal, state[0], fraction, chemistry)
+    change = rate * fraction
+    if induction is not None:
+        change = np.where(
+            induction > 0, rate, change * chemistry["exothermic_factor"]
+        )
+    fastest = float(np.max(change))
+    return chemistry["reaction_cfl"] / fastest if fastest > 0 else np.inf
 
 
 def _validate_fraction(values, shape, name):
@@ -90,14 +103,16 @@ def _validate_fraction(values, shape, name):
     return values
 
 
-def react(state, fraction, induction, dt, model="arrhenius"):
+def react(
+    state, fraction, induction, dt, chemistry, model="arrhenius"
+):
     """Advance chemistry over ``dt`` with an exponential midpoint rule.
 
-    Arrhenius depletes the reactant at ``A exp(-Ea/(R T))``. The reduced
-    ZND model first consumes the induction variable at the same rate and
-    releases heat at ``5 A exp(-Ea/(R T))`` once induction is complete.
-    Returns the new conservative state, reactant fraction and induction
-    variable (``None`` for Arrhenius).
+    Arrhenius depletes the reactant at the mixture's reaction rate. The
+    ZND model first consumes the induction variable at that rate and
+    then releases heat at ``exothermic_factor`` times it. Returns the
+    new conservative state, reactant fraction and induction variable
+    (``None`` for Arrhenius).
     """
     if model not in KINETIC_MODELS:
         raise ValueError(f"Unknown kinetic model: {model}")
@@ -117,33 +132,26 @@ def react(state, fraction, induction, dt, model="arrhenius"):
     rho = state[0]
     internal = state[-1] - kinetic_energy(state)
 
-    def rate_at(lam, energy):
-        gamma = mixture_gamma(lam)
-        pressure = np.maximum((gamma - 1) * energy, POSITIVITY_FLOOR)
-        kelvin = np.maximum(
-            pressure
-            * molar_mass(lam)
-            / (np.maximum(rho, POSITIVITY_FLOOR) * UNIVERSAL_GAS_CONSTANT),
-            POSITIVITY_FLOOR,
-        )
-        return PRE_EXPONENTIAL * np.exp(
-            -ACTIVATION_ENERGY / (ARRHENIUS_GAS_CONSTANT * kelvin)
-        )
-
     def advance(rate, duration):
         if model == "znd":
             active = np.maximum(
                 0.0, duration - induction / np.maximum(rate, 1e-300)
             )
-            lam = fraction * np.exp(-ZND_EXOTHERMIC_FACTOR * rate * active)
+            burning = chemistry["exothermic_factor"] * rate * active
+            lam = fraction * np.exp(-burning)
             beta = np.clip(induction - rate * duration, 0.0, 1.0)
         else:
             lam = fraction * np.exp(-rate * duration)
             beta = None
-        return lam, internal + HEAT_RELEASE * rho * (fraction - lam), beta
+        released = chemistry["heat_release"] * rho * (fraction - lam)
+        return lam, internal + released, beta
 
-    lam_mid, energy_mid, _ = advance(rate_at(fraction, internal), 0.5 * dt)
-    lam, energy, beta = advance(rate_at(lam_mid, energy_mid), dt)
+    lam_mid, energy_mid, _ = advance(
+        _rate(internal, rho, fraction, chemistry), 0.5 * dt
+    )
+    lam, energy, beta = advance(
+        _rate(energy_mid, rho, lam_mid, chemistry), dt
+    )
     result = state.copy()
     result[-1] += energy - internal
     return result, lam, beta

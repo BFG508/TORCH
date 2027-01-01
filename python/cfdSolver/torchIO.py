@@ -3,8 +3,8 @@ outputs.
 
 Uniform checkpoints (schema 2) store each conservative component as a
 flat float64 vector with x varying fastest. Metadata is a UTF-8 JSON
-byte vector, avoiding MATLAB/HDF5 dimension reversal and
-implementation-specific object serialization. See
+byte vector, which avoids MATLAB/HDF5 dimension reversal and
+language-specific object formats. See
 ``spec/checkpoint.md`` for the complete format.
 """
 
@@ -560,7 +560,7 @@ def _xdmf_grid(
 
 
 def write_xdmf(path, session):
-    """Write an XDMF/HDF5 snapshot that also serves as a checkpoint."""
+    """Write an XDMF/HDF5 snapshot that is also a checkpoint."""
     path = Path(path)
     if path.suffix.lower() not in (".xdmf", ".xmf"):
         raise ValueError("XDMF output requires .xdmf or .xmf")

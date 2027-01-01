@@ -3,7 +3,7 @@
 use crate::config::{Config, Geometry};
 use crate::error::{Result, invalid};
 use crate::geometry::{Corner, indices, map_point};
-use crate::physics::{mixture_gamma, primitive};
+use crate::physics::{kinetic_energy, primitive};
 use crate::session::{Grid, Simulation};
 
 /// What to show of a session.
@@ -69,6 +69,9 @@ pub fn field_names(c: &Config) -> Vec<String> {
     if c.amr.is_some() {
         names.extend(["Refinement level", "Cell volume"].map(String::from));
     }
+    if c.reactive {
+        names.push("Temperature".into());
+    }
     names.extend(
         ["Reactant fraction", "Induction fraction"].iter().take(c.fractions()).map(|s| s.to_string()),
     );
@@ -80,6 +83,7 @@ fn field_label(name: &str) -> String {
         "Pressure" => "Pressure [Pa]".into(),
         "Density" => "Density [kg/m³]".into(),
         "Reactant fraction" => "Unburned fraction".into(),
+        "Temperature" => "Temperature [K]".into(),
         "Cell volume" => "Metric cell volume".into(),
         _ if name == "Speed" || name.starts_with("Velocity ") => format!("{name} [m/s]"),
         _ => name.into(),
@@ -94,7 +98,7 @@ fn field<'a>(session: &'a Simulation, name: &str) -> Result<Box<dyn Fn(usize) ->
     }
     let state = &session.state;
     let point = move |i: usize| {
-        primitive(&state.point(i), if c.reactive { mixture_gamma(state.q[0][i]) } else { c.gamma })
+        primitive(&state.point(i), if c.reactive { c.gas_gamma(state.q[0][i]) } else { c.gamma })
     };
     Ok(match (name, session.tree()) {
         ("Pressure", _) => Box::new(move |i| point(i)[4]),
@@ -102,6 +106,11 @@ fn field<'a>(session: &'a Simulation, name: &str) -> Result<Box<dyn Fn(usize) ->
         ("Speed", _) => Box::new(move |i| {
             let p = point(i);
             (p[1] * p[1] + p[2] * p[2] + p[3] * p[3]).sqrt()
+        }),
+        ("Temperature", _) => Box::new(move |i| {
+            let u = state.point(i);
+            let gas = c.chemistry.as_ref().unwrap();
+            gas.temperature(u[0], u[4] - kinetic_energy(&u), state.q[0][i])
         }),
         ("Reactant fraction", _) => Box::new(move |i| state.q[0][i]),
         ("Induction fraction", _) => Box::new(move |i| state.q[1][i]),

@@ -1,12 +1,18 @@
 //! Exact references, error norms, conservation and exit diagnostics.
 
 use crate::case::Case;
-use crate::config::face_keys;
+use crate::config::{Config, face_keys};
 use crate::error::{Result, invalid};
+use crate::geometry::{Corner, map_point};
+use crate::mesh::Key;
+use crate::output::atomic;
+use crate::physics::primitive;
 use crate::presets::{cell_centers, preset};
 use crate::session::{Grid, Simulation};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::fmt::Write;
+use std::path::Path;
 
 /// Density, velocity and pressure.
 pub type Gas = [f64; 3];
@@ -225,4 +231,121 @@ pub fn exit_thrust(session: &Simulation, face: &str, ambient_pressure: f64) -> R
         }
     }
     Ok(total)
+}
+
+/// Time histories of the cells that contain fixed points.
+///
+/// A wave arrives when the pressure first reaches twice its initial value;
+/// the time is interpolated between steps.
+pub struct Probes {
+    config: Config,
+    points: Vec<Corner>,
+    /// Time and, for every point, the primitive state and fractions.
+    rows: Vec<(f64, Vec<Vec<f64>>)>,
+    arrival: Vec<Option<f64>>,
+}
+
+impl Probes {
+    /// `points` are logical coordinates in x,y,z order.
+    pub fn new(session: &Simulation, points: &[Vec<f64>]) -> Result<Self> {
+        let c = &session.config;
+        let inside = |p: &Vec<f64>| {
+            p.len() == c.dimension
+                && p.iter()
+                    .enumerate()
+                    .all(|(k, x)| (c.origins_xyz[k]..c.origins_xyz[k] + c.lengths_xyz[k]).contains(x))
+        };
+        if points.is_empty() || !points.iter().all(inside) {
+            return invalid("Probes need one point inside the domain each");
+        }
+        let corner = |p: &Vec<f64>| std::array::from_fn(|k| p.get(k).copied().unwrap_or(0.0));
+        let mut probes = Self {
+            config: c.clone(),
+            points: points.iter().map(corner).collect(),
+            rows: vec![],
+            arrival: vec![None; points.len()],
+        };
+        probes.record(session);
+        Ok(probes)
+    }
+
+    fn cell(&self, session: &Simulation, point: &Corner) -> usize {
+        let c = &self.config;
+        let d = c.dimension;
+        let place = |k: usize| (point[k] - c.origins_xyz[k]) / c.lengths_xyz[k] * c.counts_xyz[k] as f64;
+        match session.tree() {
+            None => (0..d)
+                .rev()
+                .fold(0, |index, k| index * c.counts_xyz[k] + (place(k) as usize).min(c.counts_xyz[k] - 1)),
+            Some(tree) => (0..=c.amr.as_ref().map_or(0, |a| a.max_level))
+                .find_map(|level| {
+                    let scale = f64::from(1u32 << level);
+                    let index = std::array::from_fn(|k| if k < d { (place(k) * scale) as i64 } else { 0 });
+                    tree.mesh.find(&Key { level: level as _, index })
+                })
+                .expect("leaves cover the domain"),
+        }
+    }
+
+    /// Store the current state at every point.
+    pub fn record(&mut self, session: &Simulation) {
+        let d = self.config.dimension;
+        let values = |point: &Corner| {
+            let i = self.cell(session, point);
+            let p = primitive(&session.state.point(i), self.config.gas_gamma(session.state.mix(i)[0]));
+            let mut row = p[..=d].to_vec();
+            row.push(p[4]);
+            row.extend(session.state.q.iter().map(|q| q[i]));
+            row
+        };
+        let row: Vec<_> = self.points.iter().map(values).collect();
+        if let (Some(first), Some((time, last))) = (self.rows.first(), self.rows.last()) {
+            for (k, arrival) in self.arrival.iter_mut().enumerate() {
+                let (level, before, now) = (2.0 * first.1[k][d + 1], last[k][d + 1], row[k][d + 1]);
+                if arrival.is_none() && now >= level {
+                    *arrival = Some(time + (session.time - time) * (level - before) / (now - before));
+                }
+            }
+        }
+        self.rows.push((session.time, row));
+    }
+
+    /// Peak pressures, arrivals and speeds between the points.
+    pub fn report(&self) -> Value {
+        let d = self.config.dimension;
+        let peak = |k: usize| self.rows.iter().fold(0.0f64, |m, (_, v)| m.max(v[k][d + 1]));
+        let speed = |k: usize| -> Option<f64> {
+            let time = (self.arrival[k + 1]? - self.arrival[k]?).abs();
+            let place =
+                |k: usize| if d == 1 { self.points[k] } else { map_point(&self.config, self.points[k]) };
+            let (a, b) = (place(k), place(k + 1));
+            let distance = (0..3).map(|i| (b[i] - a[i]).powi(2)).sum::<f64>().sqrt();
+            (time > 0.0).then_some(distance / time)
+        };
+        let count = self.points.len();
+        json!({
+            "points": self.points.iter().map(|p| &p[..d]).collect::<Vec<_>>(),
+            "peak_pressure": (0..count).map(peak).collect::<Vec<_>>(),
+            "arrival_time": self.arrival,
+            "wave_speed": (0..count - 1).map(speed).collect::<Vec<_>>(),
+        })
+    }
+
+    /// CSV with one row per step and point.
+    pub fn write(&self, path: &Path) -> Result<()> {
+        let mut names = vec!["time".to_string(), "probe".into(), "rho".into()];
+        names.extend(self.config.coordinates().iter().map(|a| format!("u_{a}")));
+        names.extend(["p", "lambda", "beta"].iter().take(1 + self.config.fractions()).map(|s| s.to_string()));
+        let mut text = names.join(",") + "\n";
+        for (time, points) in &self.rows {
+            for (k, values) in points.iter().enumerate() {
+                let _ = write!(text, "{time},{k}");
+                for value in values {
+                    let _ = write!(text, ",{value}");
+                }
+                text.push('\n');
+            }
+        }
+        atomic(path, |temporary| Ok(std::fs::write(temporary, text)?))
+    }
 }

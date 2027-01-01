@@ -9,8 +9,8 @@ addpath(here, fullfile(here, '..'));
 setupTorch;
 suites = varargin;
 if isempty(suites)
-    suites = {'testPhysics', 'testFixtures', 'testSession', ...
-        'testAdaptive', 'testOutputs', 'testParallel', 'testGui'};
+    suites = {'testPhysics', 'testChemistry', 'testFixtures', ...
+        'testSession', 'testAdaptive', 'testOutputs', 'testParallel', 'testGui'};
 end
 for suite = suites
     start = tic;

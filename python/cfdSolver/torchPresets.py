@@ -2,7 +2,7 @@
 
 Benchmark presets are read from ``presets.json`` in this package. Every
 TORCH implementation ships an identical copy of ``spec/presets.json``,
-so initial conditions agree while each language stays self-contained.
+so every language starts from the same initial conditions.
 """
 
 import json
@@ -81,6 +81,11 @@ def _inside(region, coords):
 
 def preset_primitive(name, counts=None, lengths=None, origins=None):
     """Primitive initial state ``(dimension+2, *reversed counts)``."""
+    return preset_state(name, counts, lengths, origins)[0]
+
+
+def preset_state(name, counts=None, lengths=None, origins=None):
+    """Primitive initial state and reactant mass fraction."""
     preset = get_preset(name)
     dim = preset["dimension"]
     counts = list(preset["cells"] if counts is None else counts)
@@ -96,6 +101,7 @@ def preset_primitive(name, counts=None, lengths=None, origins=None):
         (dim,) + (1,) * dim
     )
     p[-1] = background["pressure"]
+    fraction = np.full(shape, background.get("reactant", 1.0))
     for region in preset["regions"]:
         mask = _inside(region, coords)
         state = region["state"]
@@ -106,7 +112,9 @@ def preset_primitive(name, counts=None, lengths=None, origins=None):
                 p[k][mask] = value
         if "pressure" in state:
             p[-1][mask] = state["pressure"]
-    return p
+        if "reactant" in state:
+            fraction[mask] = state["reactant"]
+    return p, fraction
 
 
 def preset_options(name):
@@ -118,6 +126,7 @@ def preset_options(name):
         limiter=preset["limiter"],
         gamma=preset["gamma"],
         reactive=preset["reactive"],
+        mixture=preset.get("mixture"),
         boundaries=dict(preset["boundaries"]),
     )
 

@@ -1,5 +1,5 @@
 function testSession
-%TESTSESSION Integration contracts, metric equilibria and validation.
+%TESTSESSION Time integration, metric equilibria and validation.
 geometries = {'cartesian', 'cylindrical', 'annular', 'spherical'};
 for d = 1:3
     for geometry = geometries

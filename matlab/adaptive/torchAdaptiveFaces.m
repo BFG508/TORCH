@@ -65,6 +65,6 @@ end
             gammas = gammas(ids);
         end
         [P, g, q] = torchBoundaryGhost(states(:, ids), gammas, ...
-            fractions(:, ids), face, k, side, c.reactive);
+            fractions(:, ids), face, k, side, c);
     end
 end

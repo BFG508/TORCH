@@ -1,5 +1,6 @@
 //! Portable HDF5 checkpoints; see `spec/checkpoint.md`.
 
+use crate::chemistry::Chemistry;
 use crate::config::{Boundary, Config, Face};
 use crate::error::{Error, Result, invalid};
 use crate::exec::Exec;
@@ -169,6 +170,9 @@ pub fn upgrade_config(config: &Value, adaptive: bool) -> Result<Config> {
         c.remove(key);
     }
     let mut config: Config = serde_json::from_value(Value::Object(c)).map_err(hdf)?;
+    if config.reactive && config.chemistry.is_none() {
+        config.chemistry = Some(Chemistry::legacy());
+    }
     config.validate()?;
     Ok(config)
 }
@@ -219,6 +223,12 @@ pub fn read(path: &Path) -> Result<Simulation> {
         return invalid("Schema 1 only supports legacy Cartesian configurations");
     }
     let config = upgrade_config(&meta.config, adaptive)?;
+    if config.reactive && meta.config.get("chemistry").is_none() {
+        eprintln!(
+            "torch-rs: warning: this file predates v3.0. It keeps its original chemistry, whose heat \
+             release is about ten times too high"
+        );
+    }
     let d = config.dimension;
     if meta.geometry != config.geometry.to_string() || adaptive != config.amr.is_some() {
         return invalid("Checkpoint geometry/configuration mismatch");

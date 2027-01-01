@@ -1,7 +1,7 @@
 """Serializable per-face boundary conditions for every geometry."""
 
 import numpy as np
-from .torchPhysics import mixture_gamma as gamma_calc
+from .torchChemistry import gas_constant, mixture_gamma
 
 TYPES = (
     "outflow",
@@ -106,7 +106,7 @@ def normalize_faces(c, specification=None, _base=False):
             {"pressure", "backflow"} if kind == "pressure_outlet" else set()
         )
         allowed |= (
-            {"total_pressure", "total_temperature", "gas_constant"}
+            {"total_pressure", "total_temperature", "gas_constant", "one_way"}
             if kind == "stagnation_inlet"
             else set()
         )
@@ -135,6 +135,8 @@ def normalize_faces(c, specification=None, _base=False):
                         "Inlet/backflow velocity must point into the domain"
                     )
                 face[key] = p.tolist()
+        if not isinstance(face.get("one_way", False), bool):
+            raise ValueError("one_way must be true or false")
         if kind == "inflow" and "primitive" not in face:
             raise ValueError("Inflow requires primitive state")
         for key in (
@@ -147,7 +149,14 @@ def normalize_faces(c, specification=None, _base=False):
             )
         ):
             if key == "gas_constant":
-                face.setdefault(key, 287.0)
+                face.setdefault(
+                    key,
+                    float(
+                        gas_constant(face.get("lambda", 1.0), c["chemistry"])
+                    )
+                    if c.get("reactive")
+                    else 287.0,
+                )
             if (
                 key not in face
                 or not np.isscalar(face[key])
@@ -205,8 +214,12 @@ def normalize_faces(c, specification=None, _base=False):
     return result
 
 
-def ghost(primitive, gamma, fractions, face, direction, side, reactive):
-    """Build a face state; side=-1 is low and side=+1 is high."""
+def ghost(primitive, gamma, fractions, face, direction, side, chemistry):
+    """Build a face state; side=-1 is low and side=+1 is high.
+
+    ``chemistry`` is ``None`` for an inert gas.
+    """
+    reactive = chemistry is not None
     p = primitive.copy()
     g = np.array(gamma, copy=True)
     qs = [np.array(q, copy=True) for q in fractions]
@@ -215,13 +228,32 @@ def ghost(primitive, gamma, fractions, face, direction, side, reactive):
     if kind == "wall":
         p[normal] *= -1
     elif kind in ("inflow", "stagnation_inlet"):
-        g[...] = gamma_calc(face.get("lambda", 1.0)) if reactive else gamma
+        if reactive:
+            g[...] = mixture_gamma(face.get("lambda", 1.0), chemistry)
         for q, key in zip(qs, ("lambda", "beta")):
             q[...] = face.get(key, 1.0)
         if kind == "inflow":
             p[...] = np.asarray(face["primitive"]).reshape(
                 (-1,) + (1,) * (p.ndim - 1)
             )
+        elif face.get("one_way", False):
+            # Isentropic expansion to the interior pressure, at most
+            # choked; a higher interior pressure shuts the inlet.
+            p0, power = face["total_pressure"], g / (g - 1)
+            closed = primitive[-1] >= p0
+            throat = np.maximum(primitive[-1], p0 * (2 / (g + 1)) ** power)
+            throat = np.minimum(throat, p0)
+            heat = face["gas_constant"] * face["total_temperature"]
+            ratio = (throat / p0) ** (1 / power)
+            p[1:-1] = 0
+            p[normal] = -side * np.sqrt(2 * power * heat * (1 - ratio))
+            p[-1] = throat
+            p[0] = throat / (heat * ratio)
+            wall = primitive.copy()
+            wall[normal] *= -1
+            p = np.where(closed, wall, p)
+            g = np.where(closed, gamma, g)
+            qs = [np.where(closed, old, q) for old, q in zip(fractions, qs)]
         else:
             sound = np.sqrt(gamma * primitive[-1] / primitive[0])
             invariant = -side * primitive[normal] - 2 * sound / (gamma - 1)
@@ -272,7 +304,8 @@ def ghost(primitive, gamma, fractions, face, direction, side, reactive):
             )
             p = np.where(backflow[None], prescribed, p)
             if reactive:
-                g = np.where(backflow, gamma_calc(face.get("lambda", 1.0)), g)
+                new = mixture_gamma(face.get("lambda", 1.0), chemistry)
+                g = np.where(backflow, new, g)
             for q, key in zip(qs, ("lambda", "beta")):
                 q[...] = np.where(backflow, face.get(key, 1.0), q)
     return p, g, qs

@@ -3,7 +3,7 @@
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::exec::Exec;
-use crate::physics::{Mix, Point, physical, react};
+use crate::physics::{Mix, Point, physical, react, reaction_speed};
 
 /// Conservative components and transported fractions, one array each.
 #[derive(Clone, Debug, PartialEq)]
@@ -57,10 +57,21 @@ impl State {
         (0..self.cells()).all(|i| physical(&self.point(i)))
     }
 
+    /// Largest step that keeps every fraction change below `reaction_cfl`.
+    pub fn reaction_step(&self, c: &Config, exec: &Exec) -> f64 {
+        let Some(gas) = c.chemistry.as_ref().filter(|gas| gas.reaction_cfl > 0.0) else {
+            return f64::INFINITY;
+        };
+        let speed = |i: usize| reaction_speed(gas, &self.point(i), self.mix(i), c.kinetic_model);
+        gas.reaction_cfl / exec.collect(self.cells(), speed).into_iter().fold(0.0, f64::max)
+    }
+
     /// Advance the chemistry of every cell; returns the released energy
     /// density per cell.
     pub fn react(&mut self, c: &Config, dt: f64, exec: &Exec) -> Vec<f64> {
-        let result = exec.collect(self.cells(), |i| react(&self.point(i), self.mix(i), dt, c.kinetic_model));
+        let gas = c.chemistry.as_ref().expect("validated reactive run");
+        let result =
+            exec.collect(self.cells(), |i| react(gas, &self.point(i), self.mix(i), dt, c.kinetic_model));
         let energy = self.u.last_mut().unwrap();
         for (i, (released, mix)) in result.iter().enumerate() {
             energy[i] += released;

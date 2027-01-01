@@ -1,7 +1,7 @@
 """Reproducible timing and allocation measurements of sessions.
 
-The cases match the MATLAB function ``torchBenchmark``. Timings are
-informational: they depend on the machine and never fail a check.
+The cases match the MATLAB function ``torchBenchmark``. Timings
+depend on the machine and never fail a check.
 """
 
 import argparse

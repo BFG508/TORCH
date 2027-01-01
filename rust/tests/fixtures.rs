@@ -3,8 +3,10 @@
 
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use torch_cfd::Simulation;
 use torch_cfd::case::Case;
+use torch_cfd::detonation::detonation_report;
 use torch_cfd::mesh::Key;
 
 const TOLERANCE: f64 = 1e-11;
@@ -15,6 +17,7 @@ struct Fixture {
     name: String,
     input: Value,
     stages: Vec<Stage>,
+    detonation: Option<BTreeMap<String, f64>>,
 }
 
 #[derive(Deserialize)]
@@ -71,9 +74,15 @@ fn compare(session: &mut Simulation, stage: &Stage) -> f64 {
 #[test]
 fn cases_reproduce_every_stage() {
     let fixtures = fixtures();
-    assert_eq!(fixtures.len(), 34);
+    assert_eq!(fixtures.len(), 42);
     for fixture in fixtures {
         let mut session = Case::parse(&fixture.input.to_string()).unwrap().build().unwrap();
+        let report = detonation_report(&session).map(|r| serde_json::to_value(r).unwrap());
+        assert_eq!(report.is_some(), fixture.detonation.is_some(), "{}", fixture.name);
+        for (key, value) in fixture.detonation.iter().flatten() {
+            let error = (report.as_ref().unwrap()[key].as_f64().unwrap() / value - 1.0).abs();
+            assert!(error < TOLERANCE, "{} {key}: {error:e}", fixture.name);
+        }
         for stage in &fixture.stages {
             let error = compare(&mut session, stage);
             assert!(error < TOLERANCE, "{}: {error:e}", fixture.name);

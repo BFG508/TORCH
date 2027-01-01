@@ -7,14 +7,25 @@ if isstruct(records)
 end
 for k = 1:numel(records)
     record = records{k};
-    s = torchRunSession(torchCaseSession(record.input), 'step_limit', 3);
+    s = torchCaseSession(record.input);
+    wave = torchDetonationReport(s);
+    assert(isempty(wave) == ~isfield(record, 'detonation'), record.name);
+    if ~isempty(wave)
+        for key = fieldnames(record.detonation)'
+            close(wave.(key{1}), record.detonation.(key{1}), 1e-11, ...
+                [record.name ' ' key{1}]);
+        end
+    end
+    s = torchRunSession(s, 'step_limit', 3);
     compare(s, stage(record, 1), record.name);
 end
 
-catalog = fullfile(fileparts(which('torchPreset')), 'presets.json');
-assert(isequal(fileread(catalog), ...
-    fileread(fullfile(root, 'spec', 'presets.json'))), ...
-    'The preset catalog differs from spec/presets.json');
+for name = {'presets.json', 'mixtures.json'}
+    catalog = fullfile(fileparts(which('torchPreset')), name{1});
+    assert(isequal(fileread(catalog), ...
+        fileread(fullfile(root, 'spec', name{1}))), ...
+        'The catalog differs from spec/%s', name{1});
+end
 
 if ~torchHasHdf5
     disp('testFixtures: checkpoints skipped (no HDF5 support)');
@@ -34,6 +45,8 @@ for k = 1:numel(files)
 end
 
 legacy = fullfile(root, 'fixtures', 'legacy');
+state = warning('off', 'TORCH:Legacy');
+restore = onCleanup(@() warning(state));
 files = dir(fullfile(legacy, '*.h5'));
 assert(numel(files) >= 8, 'Legacy fixtures are missing');
 for k = 1:numel(files)

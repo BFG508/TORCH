@@ -235,7 +235,8 @@ impl Simulation {
         if self.steps >= self.config.max_steps {
             return invalid("Maximum steps reached before requested final time");
         }
-        let mut dt = self.stable_step(&self.state)?.min(t_end - self.time);
+        let limit = self.state.reaction_step(&self.config, &self.exec);
+        let mut dt = self.stable_step(&self.state)?.min(t_end - self.time).min(limit);
         for _ in 0..60 {
             if !dt.is_finite() || dt <= 0.0 || self.time + dt == self.time {
                 return invalid("Integration stalled before requested final time");

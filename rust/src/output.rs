@@ -25,7 +25,7 @@ pub fn atomic(path: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()
     };
     let result = write(&temporary).and_then(|()| Ok(finish()?));
     if result.is_err() {
-        // The error that matters is the first one.
+        // Return the first error, not one from the cleanup.
         let _ = std::fs::remove_file(&temporary);
     }
     result

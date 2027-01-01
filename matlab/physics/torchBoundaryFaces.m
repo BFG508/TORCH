@@ -51,7 +51,7 @@ if ~validate
 end
 assert(numel(faces) == 2*d, 'Require one boundary per face');
 for k = 1:2*d
-    faces{k} = validateFace(faces{k}, k, d);
+    faces{k} = validateFace(faces{k}, k, c);
 end
 validateGeometry(c, faces);
 end
@@ -79,7 +79,8 @@ if azimuth > 0 && abs(c.lengths_xyz(azimuth) - 2*pi) <= 1e-14
 end
 end
 
-function f = validateFace(f, k, d)
+function f = validateFace(f, k, c)
+d = c.dimension;
 kinds = {'outflow', 'wall', 'periodic', 'inflow', 'pressure_outlet', ...
          'stagnation_inlet'};
 assert(isstruct(f) && isfield(f, 'type') && any(strcmp(f.type, kinds)), ...
@@ -95,9 +96,25 @@ switch f.type
         positive = {'pressure'};
     case 'stagnation_inlet'
         positive = {'total_pressure', 'total_temperature', 'gas_constant'};
-        allowed = [allowed, positive];
+        allowed = [allowed, positive, {'one_way'}];
         if ~isfield(f, 'gas_constant')
             f.gas_constant = 287;
+            if isfield(c, 'chemistry')
+                fraction = 1;
+                if isfield(f, 'lambda')
+                    fraction = f.lambda;
+                end
+                [~, f.gas_constant] = torchMixtureGamma(fraction, ...
+                    c.chemistry);
+            end
+        end
+        if isfield(f, 'one_way')
+            assert(isscalar(f.one_way) && any(f.one_way == [0, 1]), ...
+                'one_way must be true or false');
+            f.one_way = logical(f.one_way);
+            if ~f.one_way
+                f = rmfield(f, 'one_way');
+            end
         end
 end
 assert(all(ismember(fieldnames(f), allowed)), 'Unknown boundary parameters');

@@ -33,7 +33,7 @@ def release(resources, widgets):
     """Dispose Tcl handles before numerical-thread garbage collection.
 
     Tk variables and images have finalizers but no public close method.
-    Retire each handle while its owning thread is available.
+    Delete each handle on the thread that owns it.
     Widgets have already been destroyed when this function is called.
     """
     for obj in resources:

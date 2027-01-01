@@ -11,7 +11,17 @@ if isempty(catalog)
     data = jsondecode(fileread(fullfile(folder, 'presets.json')));
     assert(strcmp(data.format, 'TORCH presets') && data.version == 1, ...
         'Unsupported preset catalog');
-    catalog = data.presets;
+    items = data.presets;       % a cell when optional fields differ
+    if isstruct(items)
+        items = num2cell(items);
+    end
+    for k = 1:numel(items)
+        if ~isfield(items{k}, 'mixture')
+            items{k}.mixture = '';
+        end
+        items{k} = orderfields(items{k});
+    end
+    catalog = [items{:}];
 end
 names = {catalog.id};
 if nargin == 0

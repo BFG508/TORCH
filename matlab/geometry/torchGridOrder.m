@@ -1,7 +1,7 @@
 function out = torchGridOrder(values, c, action)
 %TORCHGRIDORDER Convert between session and x-fastest cell ordering.
-%   torchGridOrder(A, c, 'flatten')  [components, reversed axes] -> columns
-%   torchGridOrder(A, c, 'restore')  columns -> [components, reversed axes]
+%   torchGridOrder(A, c, 'flatten')  [components, reversed axes] to columns
+%   torchGridOrder(A, c, 'restore')  columns to [components, reversed axes]
 d = c.dimension;
 nv = size(values, 1);
 if d == 1

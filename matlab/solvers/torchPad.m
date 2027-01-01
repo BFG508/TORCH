@@ -34,8 +34,7 @@ for side = [-1, 1]
     end
     [ghost, plane, q] = torchBoundaryGhost( ...
         reshape(interior(:, :, from, :), nv, []), plane, ...
-        reshape(fractions(:, :, from, :), nq, lo*hi), face, k, side, ...
-        c.reactive);
+        reshape(fractions(:, :, from, :), nq, lo*hi), face, k, side, c);
     P(:, :, to, :) = reshape(ghost, nv, lo, 1, hi);
     Q(:, :, to, :) = reshape(q, nq, lo, 1, hi);
     if ~isscalar(g)

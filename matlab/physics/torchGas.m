@@ -3,6 +3,6 @@ function gamma = torchGas(Q, c)
 %   Q holds the reactant fraction lambda in its first row.
 gamma = c.gamma;
 if c.reactive
-    gamma = torchMixtureGamma(Q(1, :));
+    gamma = torchMixtureGamma(Q(1, :), c.chemistry);
 end
 end

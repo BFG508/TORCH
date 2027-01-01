@@ -21,6 +21,7 @@ from matplotlib.figure import Figure
 from cfdSolver import Simulation
 from cfdSolver.torchAdaptiveGeometry import settings
 from cfdSolver.torchBoundaries import face_keys
+from cfdSolver.torchChemistry import mixture_names
 from cfdSolver.torchGeometry import coordinates
 from cfdSolver.torchIO import export_session
 from cfdSolver.torchPhysics import FLUXES, LIMITERS
@@ -233,9 +234,15 @@ class SimulationApp(tk.Tk):
         self.entries["kinetic_model"].bind(
             "<<ComboboxSelected>>", lambda event: self._states()
         )
+        self._entry(
+            setup, 20, "mixture", "Mixture", "h2_o2", mixture_names()
+        )
+        self.entries["mixture"].bind(
+            "<<ComboboxSelected>>", lambda event: self.chemistry.clear()
+        )
         for row, key, label, value in (
-            (20, "fraction", "Initial unburned fraction", 1.0),
-            (21, "beta", "Initial induction fraction", 1.0),
+            (21, "fraction", "Initial unburned fraction", 1.0),
+            (22, "beta", "Initial induction fraction", 1.0),
             (12, "density", "Density [kg/m³]", 1.0),
             (13, "u", "Local velocity 1 [m/s]", 0.0),
             (14, "v", "Local velocity 2 [m/s]", 0.0),
@@ -508,16 +515,24 @@ class SimulationApp(tk.Tk):
         )
         self.backflow_check.grid(row=12, column=0, columnspan=2, pady=7)
         self.config_controls.append(self.backflow_check)
+        self.one_way = tk.BooleanVar(value=False)
+        self.one_way_check = ttk.Checkbutton(
+            frame,
+            text="One-way reservoir (closes against higher pressure)",
+            variable=self.one_way,
+        )
+        self.one_way_check.grid(row=13, column=0, columnspan=2, pady=7)
+        self.config_controls.append(self.one_way_check)
         self.apply_face_button = ttk.Button(
             frame,
             text="Apply face condition",
             command=self.apply_face,
         )
-        self.apply_face_button.grid(row=13, column=0, columnspan=2, pady=7)
+        self.apply_face_button.grid(row=14, column=0, columnspan=2, pady=7)
         self.config_controls.append(self.apply_face_button)
         self.face_note = tk.StringVar()
         ttk.Label(frame, textvariable=self.face_note, wraplength=350).grid(
-            row=14,
+            row=15,
             column=0,
             columnspan=2,
             padx=8,
@@ -536,6 +551,7 @@ class SimulationApp(tk.Tk):
             "limiter",
             "flux",
             "kinetic_model",
+            "mixture",
             "density",
             "pressure",
             "rotation",
@@ -544,6 +560,7 @@ class SimulationApp(tk.Tk):
         ):
             self.vars[key].set(str(spec[key]))
         self.reactive.set(spec["reactive"])
+        self.chemistry = dict(spec["chemistry"])  # parameters of a custom gas
         self.adaptive.set(spec.get("adaptive", False))
         self.vars["workers"].set(str(spec.get("workers", 1)))
         for key, value in settings(**spec.get("amr", {})).items():
@@ -615,8 +632,9 @@ class SimulationApp(tk.Tk):
         name = self.vars["preset"].get()
         self.face_edits = {}
         values = preset_defaults(name)
+        self.chemistry.clear()
         self.reactive.set(values.pop("reactive"))
-        for key in ("t_end", "cfl", "limiter", "gamma"):
+        for key in ("t_end", "cfl", "limiter", "gamma", "mixture"):
             if key in values:
                 self.vars[key].set(str(values[key]))
         for key, axis_values in (
@@ -632,7 +650,14 @@ class SimulationApp(tk.Tk):
     def specification(self):
         dim = int(self.vars["dimension"].get()[0])
         result = defaults(dim, self.vars["geometry"].get())
-        for key in ("geometry", "preset", "limiter", "flux", "kinetic_model"):
+        for key in (
+            "geometry",
+            "preset",
+            "limiter",
+            "flux",
+            "kinetic_model",
+            "mixture",
+        ):
             result[key] = self.vars[key].get()
         for key in (
             "t_end",
@@ -654,6 +679,8 @@ class SimulationApp(tk.Tk):
         ]
         result["velocities"] = [float(self.vars[a].get()) for a in "uvw"[:dim]]
         result["reactive"] = self.reactive.get()
+        if self.chemistry:
+            result["chemistry"] = self.chemistry
         result["workers"] = int(self.vars["workers"].get())
         result["adaptive"] = self.adaptive.get()
         result["amr"] = {
@@ -705,6 +732,7 @@ class SimulationApp(tk.Tk):
             if face["type"] == "pressure_outlet":
                 self.vars["face_pressure"].set(str(face["pressure"]))
             self.backflow.set("backflow" in face)
+            self.one_way.set(face.get("one_way", False))
             self._face_type()
         except (ValueError, KeyError):
             self.face_note.set(
@@ -722,7 +750,9 @@ class SimulationApp(tk.Tk):
         if primitive or kind == "pressure_outlet":
             active.add("face_pressure")
         if kind == "stagnation_inlet":
-            active.update(["face_p0", "face_t0", "face_r"])
+            active.update(["face_p0", "face_t0"])
+            if not self.reactive.get():  # a mixture sets its own constant
+                active.add("face_r")
         if kind in ("inflow", "stagnation_inlet", "pressure_outlet"):
             if self.reactive.get():
                 active.add("face_lambda")
@@ -744,6 +774,13 @@ class SimulationApp(tk.Tk):
             state=(
                 "normal"
                 if kind == "pressure_outlet" and not locked
+                else "disabled"
+            ),
+        )
+        self.one_way_check.configure(
+            state=(
+                "normal"
+                if kind == "stagnation_inlet" and not locked
                 else "disabled"
             ),
         )
@@ -774,7 +811,10 @@ class SimulationApp(tk.Tk):
                     ("total_temperature", "face_t0"),
                     ("gas_constant", "face_r"),
                 ):
-                    face[target] = float(self.vars[source].get())
+                    if target != "gas_constant" or not self.reactive.get():
+                        face[target] = float(self.vars[source].get())
+                if self.one_way.get():
+                    face["one_way"] = True
             if kind in ("inflow", "pressure_outlet", "stagnation_inlet"):
                 face["lambda"] = float(self.vars["face_lambda"].get())
                 face["beta"] = float(self.vars["face_beta"].get())
@@ -846,6 +886,9 @@ class SimulationApp(tk.Tk):
                 state="normal" if reactive else "disabled"
             )
             self.entries["kinetic_model"].configure(
+                state="readonly" if reactive else "disabled"
+            )
+            self.entries["mixture"].configure(
                 state="readonly" if reactive else "disabled"
             )
             self.entries["beta"].configure(

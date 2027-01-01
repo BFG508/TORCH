@@ -30,6 +30,7 @@ classdef torchGui < handle
     end
 
     properties (Access = private)
+        Chemistry = struct  % parameters that replace those of the mixture
         Labels = struct
         SetupKeys = {}      % inputs locked while a session exists
         Buttons = struct
@@ -79,10 +80,13 @@ classdef torchGui < handle
             app.Inputs.dimension.Value = sprintf('%dD', d);
             app.Inputs.preset.Items = ...
                 torchGuiModel('presets', d, spec.geometry);
+            app.Chemistry = spec.chemistry;
+            app.Inputs.mixture.Items = ...
+                unique([torchMixture(), {spec.mixture}], 'stable');
             for key = {'geometry', 'preset', 't_end', 'cfl', 'gamma', ...
                     'limiter', 'flux', 'reactive', 'kinetic_model', ...
-                    'density', 'pressure', 'rotation', 'fraction', ...
-                    'beta', 'workers', 'adaptive'}
+                    'mixture', 'density', 'pressure', 'rotation', ...
+                    'fraction', 'beta', 'workers', 'adaptive'}
                 app.Inputs.(key{1}).Value = spec.(key{1});
             end
             for key = fieldnames(spec.amr)'
@@ -122,7 +126,8 @@ classdef torchGui < handle
             d = app.dimension();
             spec = torchGuiModel('defaults', d, app.Inputs.geometry.Value);
             for key = {'preset', 't_end', 'cfl', 'gamma', 'limiter', ...
-                    'flux', 'reactive', 'kinetic_model', 'density', ...
+                    'flux', 'reactive', 'kinetic_model', 'mixture', ...
+                    'density', ...
                     'pressure', 'rotation', 'fraction', 'beta', ...
                     'workers', 'adaptive'}
                 spec.(key{1}) = app.Inputs.(key{1}).Value;
@@ -138,6 +143,7 @@ classdef torchGui < handle
             for key = fieldnames(spec.amr)'
                 spec.amr.(key{1}) = app.Inputs.(['amr_' key{1}]).Value;
             end
+            spec.chemistry = app.Chemistry;
             spec.face_edits = app.FaceEdits;
         end
 
@@ -521,8 +527,10 @@ classdef torchGui < handle
 
         function changePreset(app)
             app.FaceEdits = struct;
+            app.Chemistry = struct;
             values = torchGuiModel('preset', app.Inputs.preset.Value);
-            for key = {'t_end', 'cfl', 'limiter', 'gamma', 'reactive'}
+            for key = {'t_end', 'cfl', 'limiter', 'gamma', 'reactive', ...
+                    'mixture'}
                 if isfield(values, key{1})
                     app.Inputs.(key{1}).Value = values.(key{1});
                 end
@@ -530,6 +538,10 @@ classdef torchGui < handle
             app.setAxes(values);
             app.showFace();
             app.updateControls();
+        end
+
+        function changeMixture(app)
+            app.Chemistry = struct;
         end
 
         function showFace(app)
@@ -562,6 +574,8 @@ classdef torchGui < handle
                     app.Inputs.(['face_' name{1}]).Value = face.(name{1});
                 end
             end
+            app.Inputs.face_one_way.Value = isfield(face, 'one_way') ...
+                && logical(face.one_way);
             app.Backflow.Value = isfield(face, 'backflow');
             app.updateFace();
         end
@@ -587,7 +601,13 @@ classdef torchGui < handle
                     end
                 case 'stagnation_inlet'
                     names = [names, {'total_pressure', ...
-                        'total_temperature', 'gas_constant'}];
+                        'total_temperature'}];
+                    if ~app.Inputs.reactive.Value
+                        names{end+1} = 'gas_constant';
+                    end
+                    if value('one_way')
+                        face.one_way = true;
+                    end
                 otherwise
                     names = {};
             end
@@ -614,7 +634,10 @@ classdef torchGui < handle
             end
             app.enable({'face_pressure'}, free && (state || outlet));
             app.enable({'face_total_pressure', 'face_total_temperature', ...
-                'face_gas_constant'}, free && reservoir);
+                'face_one_way'}, free && reservoir);
+            % A mixture sets its own gas constant.
+            app.enable({'face_gas_constant'}, free && reservoir ...
+                && ~app.Inputs.reactive.Value);
             app.enable({'face_lambda'}, free && incoming);
             app.enable({'face_beta'}, free && incoming ...
                 && strcmp(app.Inputs.kinetic_model.Value, 'znd'));
@@ -642,7 +665,7 @@ classdef torchGui < handle
             end
             reactive = app.Inputs.reactive.Value;
             app.enable({'gamma'}, free && ~reactive);
-            app.enable({'kinetic_model', 'fraction'}, free && reactive);
+            app.enable({'kinetic_model', 'mixture', 'fraction'}, free && reactive);
             app.enable({'beta'}, free && reactive ...
                 && strcmp(app.Inputs.kinetic_model.Value, 'znd'));
             adaptive = app.Inputs.adaptive.Value;
@@ -764,7 +787,7 @@ classdef torchGui < handle
         end
 
         function buildSetup(app, tab)
-            grid = form(tab, 20);
+            grid = form(tab, 21);
             domain = @() app.changeDomain();
             states = @() app.updateControls();
             app.choice(grid, 'dimension', 'Dimensions', ...
@@ -790,6 +813,8 @@ classdef torchGui < handle
             app.check(grid, 'reactive', 'Reactive flow', states);
             app.choice(grid, 'kinetic_model', 'Chemistry', ...
                 {'arrhenius', 'znd'}, states);
+            app.choice(grid, 'mixture', 'Mixture', torchMixture(), ...
+                @() app.changeMixture());
             app.number(grid, 'fraction', 'Initial unburned fraction', 1);
             app.number(grid, 'beta', 'Initial induction fraction', 1);
             app.SetupKeys = {'dimension', 'geometry', 'preset', 'cfl', ...
@@ -809,7 +834,7 @@ classdef torchGui < handle
         end
 
         function buildBoundaries(app, tab)
-            grid = form(tab, 16);
+            grid = form(tab, 17);
             uilabel(grid, 'Text', 'Face');
             app.Face = uidropdown(grid, ...
                 'ValueChangedFcn', @(~, ~) app.showFace());
@@ -829,6 +854,9 @@ classdef torchGui < handle
                 'Gas constant [J/(kg K)]', 287);
             app.number(grid, 'face_lambda', 'Incoming unburned fraction', 1);
             app.number(grid, 'face_beta', 'Incoming induction fraction', 1);
+            app.check(grid, 'face_one_way', ...
+                'One-way reservoir (closes against higher pressure)', ...
+                @() app.updateFace());
             app.Backflow = uicheckbox(grid, 'Text', ...
                 'Specify pressure-outlet backflow', ...
                 'ValueChangedFcn', @(~, ~) app.updateFace());

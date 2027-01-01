@@ -1,4 +1,4 @@
-"""Bounded allocation and time-step contracts."""
+"""Limits on allocations and on the time step."""
 
 import copy
 import gc
@@ -55,9 +55,10 @@ class PerformanceContracts(unittest.TestCase):
                 )
             },
         )
-        gamma_inlet = 4.5 / 3.5
+        gas = s.config["chemistry"]
+        gamma_inlet = gas["gamma_product"]
         expected_rate = (100 + np.sqrt(gamma_inlet * 1e6)) * 12 + np.sqrt(
-            1.4
+            gas["gamma_reactant"]
         ) * 8
         self.assertAlmostEqual(
             cfl_dt(s.state, s.lam, s.config, s.metrics),

@@ -22,7 +22,15 @@ for k = 1:2:numel(varargin)
         o.(key) = value;
     end
 end
-P = torchPresetPrimitive(name, counts, o.lengths, o.origins);
+[P, reactant] = torchPresetPrimitive(name, counts, o.lengths, o.origins);
+if isequal(o.reactive, true)
+    if ~isfield(o, 'mixture')
+        o.mixture = preset.mixture;
+    end
+    if ~isfield(o, 'lambda_init')
+        o.lambda_init = reactant;
+    end
+end
 lengths = o.lengths;
 o = rmfield(o, 'lengths');
 options = [fieldnames(o), struct2cell(o)]';

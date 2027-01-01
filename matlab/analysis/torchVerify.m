@@ -12,7 +12,8 @@ studies = { ... % case, dimensions, full meshes, quick meshes, minimum order
     'vortex', 2:3, [24, 48, 96], [16, 32], 1.0; ...
     'acoustic', 1:3, [12, 24, 48], [8, 16], 1.0; ...
     'shock', 1:3, [80, 160, 320], [40, 80], 0.6; ...
-    'adaptive_advection', 1:3, [16, 32, 64], [12, 24], 1.7};
+    'adaptive_advection', 1:3, [16, 32, 64], [12, 24], 1.7; ...
+    'detonation', 1, [200, 400, 800], [100, 200], 0.3};
 checks = {};
 results = {};
 for flux = {'hllc', 'rusanov'}
@@ -51,6 +52,8 @@ ok = true;
 for j = 1:numel(meshes)
     if strcmp(kind, 'adaptive_advection')
         row = adaptiveAdvection(meshes(j), d, flux);
+    elseif strcmp(kind, 'detonation')
+        row = detonation(meshes(j), flux);
     else
         row = measureCase(kind, meshes(j), d, flux);
     end
@@ -60,6 +63,9 @@ for j = 1:numel(meshes)
             && row.shock_position_error < 2 / meshes(1);
     end
     rows{j} = row;
+end
+if strcmp(kind, 'detonation')
+    ok = ok && row.speed_error < 0.01 * (1 + (numel(meshes) < 3));
 end
 errors = cellfun(@(row) row.density_l1, rows);
 orders = log2(errors(1:end-1) ./ errors(2:end));
@@ -138,6 +144,40 @@ row = struct('case', 'adaptive_advection', 'dimension', d, 'flux', flux, ...
     'time', s.time, 'steps', s.steps, ...
     'density_l1', sum(abs(s.state(1, :) - exact) .* s.mesh.volumes), ...
     'balance_linf', balance(s));
+end
+
+function row = detonation(n, flux)
+% Steady Zeldovich-von Neumann-Doring wave of the ideal mixture.
+width = 40;
+start = 15;
+gas = torchChemistry('ideal');
+wave = torchZndProfile(gas, 1, 1);
+[P, fraction] = profile(0);
+s = torchRunSession(torchCreateSession(P, width, 't_end', 3, 'flux', flux, ...
+    'reactive', true, 'mixture', 'ideal', 'lambda_init', fraction));
+[exact, fraction] = profile(s.time);
+exact = torchConservative(exact, torchMixtureGamma(fraction, gas));
+difference = abs(s.state - exact);
+P = torchPrimitive(s.state, torchGas(s.lam, s.config));
+k = find(P(end, :) > 10, 1, 'last');
+front = k - 0.5 + (P(end, k) - 10) / (P(end, k) - P(end, k+1));
+speed = (front * width / n - start) / s.time;
+row = struct('case', 'detonation', 'dimension', 1, 'flux', flux, ...
+    'counts', n, 'time', s.time, 'steps', s.steps, ...
+    'density_l1', mean(difference(1, :)), ...
+    'conservative_l1', mean(difference(:)), 'balance_linf', balance(s), ...
+    'speed', speed, 'speed_error', abs(speed / wave.speed - 1));
+
+    function [P, fraction] = profile(time)
+        behind = start + wave.speed * time - ((1:n) - 0.5) * width / n;
+        burned = behind > 0;
+        behind = min(behind(burned), wave.distance(end));
+        P = repmat([1; 0; 1; 1], 1, n);
+        P(:, burned) = interp1(wave.distance', ...
+            [wave.primitive; wave.reactant]', behind')';
+        fraction = P(4, :);
+        P = P(1:3, :);
+    end
 end
 
 function value = balance(s)

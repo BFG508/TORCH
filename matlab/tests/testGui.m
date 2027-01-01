@@ -4,6 +4,12 @@ for d = 1:3
     spec = torchGuiModel('defaults', d);
     s = torchCaseSession(torchGuiModel('case', spec));
     back = torchGuiModel('session', s);
+    gas = torchCaseSession(struct('preset', 'reactive_ignition_1d', ...
+        'cells', 8, 'chemistry', struct('heat_release', 5e6)));
+    form = torchGuiModel('session', gas);
+    form.preset = 'reactive_ignition_1d';
+    copy = torchCaseSession(torchGuiModel('case', form));
+    assert(isequal(copy.config.chemistry, gas.config.chemistry));
     for key = {'dimension', 'counts', 'lengths', 't_end', 'flux', 'reactive'}
         assert(isequal(back.(key{1}), spec.(key{1})), key{1});
     end
@@ -21,6 +27,7 @@ app.Inputs.folder.Value = folder;
 
 % Editing a face: an invalid pair of conditions is refused.
 app.set('preset', 'rde_chamber_2d');
+assert(strcmp(app.Inputs.mixture.Value, 'ideal'));
 app.set('kinetic_model', 'znd');
 app.Inputs.cells1.Value = 24;
 app.Inputs.cells2.Value = 16;
@@ -31,6 +38,7 @@ assert(strcmp(app.FaceEdits.x_max.type, 'outflow'));
 app.saveCase(fullfile(folder, 'case.json'));
 saved = jsondecode(fileread(fullfile(folder, 'case.json')));
 assert(strcmp(saved.boundaries.x_min.type, 'wall'));
+assert(strcmp(saved.mixture, 'ideal') && saved.boundaries.y_min.one_way);
 
 % Run, pause and resume; the window shows the latest state.
 app.run();
@@ -78,7 +86,7 @@ wait(app);
 assert(startsWith(app.Status.Text, 'Completed'), app.Status.Text);
 assert(isfield(app.Displayed, 'mesh') && size(app.Plane.faces, 2) == 4);
 
-% Errors stay inside the window.
+% The window reports errors and stays open.
 app.reset();
 app.Inputs.cells1.Value = 1;
 app.run();

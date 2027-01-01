@@ -1,6 +1,7 @@
-function P = torchPresetPrimitive(name, counts, lengths, origins)
+function [P, reactant] = torchPresetPrimitive(name, counts, lengths, origins)
 %TORCHPRESETPRIMITIVE Initial primitives of a catalog preset.
-%   P = torchPresetPrimitive(name, counts, lengths, origins); empty or
+%   [P, reactant] = torchPresetPrimitive(name, counts, lengths, origins)
+%   returns the primitives and the reactant fraction. Empty or
 %   omitted arguments use the catalog mesh. Later regions override earlier
 %   ones and the background state.
 preset = torchPreset(name);
@@ -19,8 +20,12 @@ c = struct('dimension', d, 'counts_xyz', counts(:)', ...
     'lengths_xyz', lengths(:)', 'origins_xyz', origins(:)');
 X = torchCellCenters(c);
 P = repmat([preset.background.density; preset.background.velocity(:); ...
-    preset.background.pressure], 1, size(X, 2));
-rows = struct('density', 1, 'velocity', 2:d+1, 'pressure', d+2);
+    preset.background.pressure; 1], 1, size(X, 2));
+rows = struct('density', 1, 'velocity', 2:d+1, 'pressure', d+2, ...
+    'reactant', d+3);
+if isfield(preset.background, 'reactant')
+    P(end, :) = preset.background.reactant;
+end
 for region = reshape(asCell(preset.regions), 1, [])
     mask = inside(region{1}, X);
     state = region{1}.state;
@@ -28,7 +33,12 @@ for region = reshape(asCell(preset.regions), 1, [])
         P(rows.(key{1}), mask) = repmat(state.(key{1})(:), 1, sum(mask));
     end
 end
-P = torchGridOrder(P, c, 'restore');
+shape = c.counts_xyz(end:-1:1);
+reactant = reshape(torchGridOrder(P(end, :), c, 'restore'), [shape, 1]);
+if d == 1
+    reactant = reactant(:)';
+end
+P = torchGridOrder(P(1:end-1, :), c, 'restore');
 end
 
 function mask = inside(region, X)

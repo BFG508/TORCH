@@ -1,8 +1,8 @@
 //! TORCH: Transient Omni-dimensional Reactive Computational Hydrodynamics.
 //!
 //! Conservative finite volumes for the compressible Euler equations with
-//! reduced H2/O2 chemistry in 1D, 2D and 3D. [`Simulation`] is the entry
-//! point; [`case`] runs the portable case files.
+//! reduced chemistry of any premixed gas in 1D, 2D and 3D. Start with
+//! [`Simulation`], or with [`case`] for portable case files.
 
 pub mod adaptive;
 pub mod analysis;
@@ -10,7 +10,9 @@ pub mod benchmark;
 pub mod boundary;
 pub mod case;
 pub mod checkpoint;
+pub mod chemistry;
 pub mod config;
+pub mod detonation;
 pub mod error;
 pub mod exec;
 pub mod figure;

@@ -3,22 +3,33 @@
 //! Vortex: Spiegel, Huynh and DeBonis, NASA document 20150018403.
 //! Normal shock: NASA Glenn normal-shock relations (NACA Report 1135).
 //! Acoustics: a right-running mode of linearized ideal-gas Euler.
+//! Detonation: the steady Zeldovich-von Neumann-Doring wave.
 
+use crate::chemistry::Chemistry;
 use crate::config::{Amr, Boundary, Config, Face, Geometry};
+use crate::detonation::{Profile, znd_profile};
 use crate::error::{Result, invalid};
 use crate::geometry::indices;
-use crate::physics::{Flux, Point, named};
+use crate::physics::{Flux, Kinetics, Point, named};
 use crate::session::Simulation;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::{PI, TAU};
 
 named!(
     /// Mesh studies with a known solution.
-    Study { Vortex = "vortex", Acoustic = "acoustic", Shock = "shock", AdaptiveAdvection = "adaptive_advection" }
+    Study {
+        Vortex = "vortex",
+        Acoustic = "acoustic",
+        Shock = "shock",
+        AdaptiveAdvection = "adaptive_advection",
+        Detonation = "detonation"
+    }
 );
 
 const GAMMA: f64 = 1.4;
 const ROUNDOFF: f64 = 5e-13;
+const DETONATION_LENGTH: f64 = 40.0;
+const DETONATION_START: f64 = 15.0;
 
 /// Convert reference primitives without calling the solver.
 fn to_conservative(p: &Point) -> Point {
@@ -96,6 +107,10 @@ pub struct Record {
     pub plateau_linf: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shock_position_error: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed_error: Option<f64>,
 }
 
 fn start(
@@ -122,8 +137,83 @@ fn finish(session: &mut Simulation) -> Result<()> {
     Ok(())
 }
 
+/// Largest balance residual over the initial integrals.
+fn balance(session: &Simulation) -> f64 {
+    let residual = session.balance_residual();
+    let scaled = residual.iter().zip(&session.initial_integral).map(|(r, i)| r.abs() / i.abs().max(1.0));
+    scaled.fold(0.0, f64::max)
+}
+
+/// Linear interpolation that holds the end values.
+fn interpolate(x: f64, nodes: &[f64], value: impl Fn(usize) -> f64) -> f64 {
+    match nodes.partition_point(|node| *node <= x) {
+        0 => value(0),
+        k if k == nodes.len() => value(k - 1),
+        k => value(k - 1) + (value(k) - value(k - 1)) * (x - nodes[k - 1]) / (nodes[k] - nodes[k - 1]),
+    }
+}
+
+/// Density, velocity, pressure and reactant of the steady detonation.
+fn detonation_wave(wave: &Profile, n: usize, time: f64) -> [Vec<f64>; 4] {
+    let mut out = [vec![1.0; n], vec![0.0; n], vec![1.0; n], vec![1.0; n]];
+    for i in 0..n {
+        let x = (i as f64 + 0.5) * DETONATION_LENGTH / n as f64;
+        let behind = DETONATION_START + wave.wave.speed * time - x;
+        if behind > 0.0 {
+            for (v, row) in out.iter_mut().enumerate() {
+                row[i] = interpolate(behind, &wave.distance, |k| {
+                    wave.primitive[k].get(v).copied().unwrap_or(wave.reactant[k])
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Propagate the ideal detonation and measure its speed.
+fn measure_detonation(n: usize, flux: Flux) -> Result<Record> {
+    let chemistry = Chemistry::new(Some("ideal"), &Default::default())?;
+    let Some(wave) = znd_profile(&chemistry, 1.0, 1.0, Kinetics::Arrhenius) else {
+        return invalid("The ideal mixture must detonate");
+    };
+    let mut c = Config::new(Geometry::Cartesian, &[n], &[DETONATION_LENGTH], &[0.0]);
+    (c.flux, c.t_end, c.reactive, c.chemistry) = (flux, 3.0, true, Some(chemistry));
+    let [rho, u, p, fraction] = detonation_wave(&wave, n, 0.0);
+    let mut session = Simulation::new(c, &[rho, u, p], vec![fraction])?;
+    finish(&mut session)?;
+    let exact = detonation_wave(&wave, n, session.time);
+    let error = session.state.u[0].iter().zip(&exact[0]).map(|(a, b)| (a - b).abs()).sum::<f64>();
+    let pressure = &session.primitive()[2];
+    let Some(k) = pressure[..n - 1].iter().rposition(|p| *p > 10.0) else {
+        return invalid("The detonation died");
+    };
+    let front = k as f64 + 0.5 + (pressure[k] - 10.0) / (pressure[k] - pressure[k + 1]);
+    let speed = (front * DETONATION_LENGTH / n as f64 - DETONATION_START) / session.time;
+    Ok(Record {
+        case: Study::Detonation,
+        dimension: 1,
+        flux,
+        counts: vec![n],
+        leaves: None,
+        time: session.time,
+        steps: session.steps,
+        density_l1: error / n as f64,
+        balance_linf: balance(&session),
+        plateau_linf: None,
+        shock_position_error: None,
+        speed: Some(speed),
+        speed_error: Some((speed / wave.wave.speed - 1.0).abs()),
+    })
+}
+
 /// Run one mesh and compare it with its reference.
 pub fn measure(case: Study, n: usize, dimension: usize, flux: Flux) -> Result<Record> {
+    if case == Study::Detonation {
+        if dimension != 1 {
+            return invalid("The detonation study is one-dimensional");
+        }
+        return measure_detonation(n, flux);
+    }
     let d = dimension;
     let mut counts = vec![if case == Study::Vortex || case == Study::Acoustic { n } else { 4 }; d];
     counts[0] = n;
@@ -159,6 +249,7 @@ pub fn measure(case: Study, n: usize, dimension: usize, flux: Flux) -> Result<Re
         Study::AdaptiveAdvection => {
             to_conservative(&[1.0 + 0.2 * sinc(h) * (TAU * x(i[0])).sin(), 0.5, 0.0, 0.0, 1.0])
         }
+        Study::Detonation => unreachable!("measured on its own"),
     };
     let t_end = [0.5, 0.05, 0.05, 0.1][case as usize];
     let mut session = start(c, flux, t_end, |i| reference(i, 0.0))?;
@@ -200,8 +291,6 @@ pub fn measure(case: Study, n: usize, dimension: usize, flux: Flux) -> Result<Re
         let steepest = (0..n - 1).max_by(|&a, &b| jump(a).total_cmp(&jump(b)).then(b.cmp(&a))).unwrap();
         position = Some(((steepest + 1) as f64 / n as f64 - 0.5).abs());
     }
-    let residual = session.balance_residual();
-    let scaled = residual.iter().zip(&session.initial_integral).map(|(r, i)| r.abs() / i.abs().max(1.0));
     Ok(Record {
         case,
         dimension,
@@ -211,9 +300,11 @@ pub fn measure(case: Study, n: usize, dimension: usize, flux: Flux) -> Result<Re
         time: session.time,
         steps: session.steps,
         density_l1,
-        balance_linf: scaled.fold(0.0, f64::max),
+        balance_linf: balance(&session),
         plateau_linf: plateau,
         shock_position_error: position,
+        speed: None,
+        speed_error: None,
     })
 }
 
@@ -244,11 +335,12 @@ pub fn report(quick: bool) -> Result<Report> {
     use Study::*;
     // Dimensions, full meshes, quick meshes and minimum order.
     type Plan = (Study, &'static [usize], &'static [usize], &'static [usize], f64);
-    let studies: [Plan; 4] = [
+    let studies: [Plan; 5] = [
         (Vortex, &[2, 3], &[24, 48, 96], &[16, 32], 1.0),
         (Acoustic, &[1, 2, 3], &[12, 24, 48], &[8, 16], 1.0),
         (Shock, &[1, 2, 3], &[80, 160, 320], &[40, 80], 0.6),
         (AdaptiveAdvection, &[1, 2, 3], &[16, 32, 64], &[12, 24], 1.7),
+        (Detonation, &[1], &[200, 400, 800], &[100, 200], 0.3),
     ];
     let (mut checks, mut results) = (vec![], vec![]);
     for &flux in Flux::ALL {
@@ -275,11 +367,14 @@ pub fn report(quick: bool) -> Result<Report> {
                     };
                     group[1..].iter().zip(&orders).all(enough)
                 };
-                let sound = group.iter().all(|r| {
-                    r.balance_linf < 2e-10
-                        && r.plateau_linf.is_none_or(|p| p < 0.03)
-                        && r.shock_position_error.is_none_or(|p| p < 2.0 / meshes[0] as f64)
-                });
+                let slowest = if quick { 0.02 } else { 0.01 };
+                let timed = group.last().and_then(|r| r.speed_error).is_none_or(|e| e < slowest);
+                let sound = timed
+                    && group.iter().all(|r| {
+                        r.balance_linf < 2e-10
+                            && r.plateau_linf.is_none_or(|p| p < 0.03)
+                            && r.shock_position_error.is_none_or(|p| p < 2.0 / meshes[0] as f64)
+                    });
                 checks.push(Check {
                     case,
                     dimension: d,

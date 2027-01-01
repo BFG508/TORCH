@@ -27,7 +27,7 @@ packages = ["cfdSolver", "desktop"]
 py-modules = ["torchCli", "torchGui"]
 
 [tool.setuptools.package-data]
-cfdSolver = ["presets.json"]
+cfdSolver = ["presets.json", "mixtures.json"]
 desktop = ["icon.png"]
 
 [tool.setuptools.dynamic]

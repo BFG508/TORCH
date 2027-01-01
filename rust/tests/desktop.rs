@@ -44,7 +44,8 @@ fn every_form_choice_builds() {
                     .unwrap()
                     .build()
                     .unwrap_or_else(|e| panic!("{geometry} {dimension}D {name}: {e}"));
-                assert_eq!(session.config.face_boundaries, spec.faces());
+                let kinds = |faces: &[Face]| faces.iter().map(|f| f.kind).collect::<Vec<_>>();
+                assert_eq!(kinds(&session.config.face_boundaries), kinds(&spec.faces()));
             }
         }
     }
@@ -60,7 +61,9 @@ fn faces_keep_periodic_pairs() {
     assert_eq!(spec.faces()[1].kind, Boundary::Wall);
     spec.select("rde_chamber_2d");
     assert!(spec.edits.is_empty());
-    assert_eq!(spec.faces()[2].kind, Boundary::Inflow);
+    assert_eq!(spec.faces()[2].kind, Boundary::StagnationInlet);
+    assert!(spec.faces()[2].one_way);
+    assert_eq!(spec.chemistry.mixture, "ideal");
 }
 
 #[test]

@@ -1,5 +1,6 @@
 //! Validated run configuration, shared by sessions, files and desktop.
 
+use crate::chemistry::Chemistry;
 use crate::error::{Result, invalid};
 use crate::physics::{Flux, Kinetics, Limiter, Point, named};
 use serde::{Deserialize, Serialize};
@@ -35,6 +36,9 @@ pub struct Face {
     pub total_temperature: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gas_constant: Option<f64>,
+    /// Expand to the interior pressure and close when it is higher.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub one_way: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lambda: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -51,12 +55,18 @@ impl Face {
         [self.lambda.unwrap_or(1.0), self.beta.unwrap_or(1.0)]
     }
 
-    fn validate(&mut self, direction: usize, high: bool, dimension: usize) -> Result<()> {
+    fn validate(
+        &mut self,
+        direction: usize,
+        high: bool,
+        dimension: usize,
+        gas: Option<&Chemistry>,
+    ) -> Result<()> {
         use Boundary::*;
         let reservoir = [self.total_pressure, self.total_temperature, self.gas_constant];
         if self.primitive.is_some() && self.kind != Inflow
             || (self.pressure.is_some() || self.backflow.is_some()) && self.kind != PressureOutlet
-            || reservoir.iter().any(Option::is_some) && self.kind != StagnationInlet
+            || (self.one_way || reservoir.iter().any(Option::is_some)) && self.kind != StagnationInlet
         {
             return invalid("Unknown boundary parameters");
         }
@@ -79,7 +89,8 @@ impl Face {
             Inflow if self.primitive.is_none() => return invalid("Inflow requires primitive state"),
             PressureOutlet => vec![self.pressure],
             StagnationInlet => {
-                self.gas_constant.get_or_insert(287.0);
+                let fraction = self.mix()[0];
+                self.gas_constant.get_or_insert_with(|| gas.map_or(287.0, |g| g.gas_constant(fraction)));
                 vec![self.total_pressure, self.total_temperature, self.gas_constant]
             }
             _ => vec![],
@@ -157,6 +168,9 @@ pub struct Config {
     pub reactive: bool,
     pub kinetic_model: Kinetics,
     pub max_steps: u64,
+    /// Present exactly in reactive runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chemistry: Option<Chemistry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amr: Option<Amr>,
 }
@@ -188,6 +202,7 @@ impl Config {
             reactive: false,
             kinetic_model: Kinetics::Arrhenius,
             max_steps: MAX_STEPS,
+            chemistry: None,
             amr: None,
         };
         config.face_boundaries = config.default_faces();
@@ -196,6 +211,12 @@ impl Config {
 
     pub fn cells(&self) -> usize {
         self.counts_xyz.iter().product()
+    }
+
+    /// Heat-capacity ratio at a reactant fraction.
+    #[inline(always)]
+    pub fn gas_gamma(&self, fraction: f64) -> f64 {
+        self.chemistry.as_ref().map_or(self.gamma, |c| c.gamma(fraction))
     }
 
     /// Number of transported fractions.
@@ -317,7 +338,7 @@ impl Config {
             return invalid("Require one boundary per face");
         }
         for (i, face) in self.face_boundaries.iter_mut().enumerate() {
-            face.validate(i / 2, i % 2 == 1, d)?;
+            face.validate(i / 2, i % 2 == 1, d, self.chemistry.as_ref())?;
         }
         let is = |i: usize, kind: Boundary| self.face_boundaries[i].kind == kind;
         let periodic = |axis: usize| is(2 * axis, Boundary::Periodic);
@@ -369,6 +390,12 @@ impl Config {
         }
         if let Some(amr) = &self.amr {
             amr.validate()?;
+        }
+        if self.reactive != self.chemistry.is_some() {
+            return invalid("Exactly the reactive runs need a chemistry");
+        }
+        if let Some(chemistry) = &self.chemistry {
+            chemistry.validate()?;
         }
         self.validate_faces()
     }

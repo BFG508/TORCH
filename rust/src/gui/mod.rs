@@ -4,6 +4,7 @@ pub mod model;
 pub mod plot;
 pub mod runner;
 
+use crate::chemistry::mixtures;
 use crate::config::{Boundary, Face, Geometry};
 use crate::error::{Error, Result, invalid};
 use crate::figure;
@@ -13,7 +14,7 @@ use crate::presets::TemplateName;
 use crate::session::Simulation;
 use crate::view::{View, field_names, short, slice_count};
 use eframe::egui::{self, Button, Color32, ComboBox, DragValue, RichText, Sense, Slider, Ui};
-use model::{Spec, initial_names};
+use model::{Spec, gas, initial_names};
 use plot::Plot;
 use runner::{Finished, Runner};
 use std::fmt::Display;
@@ -354,9 +355,20 @@ impl Desktop {
             number(ui, "Rotation rate [rad/s]", &mut spec.rotation, !moving);
         });
         ui.add_space(8.0);
-        ui.add_enabled(free, egui::Checkbox::new(&mut spec.reactive, "Reactive flow"));
+        if ui.add_enabled(free, egui::Checkbox::new(&mut spec.reactive, "Reactive flow")).changed() {
+            // A mixture sets its own gas constant.
+            for face in spec.edits.values_mut().filter(|f| f.kind == Boundary::StagnationInlet) {
+                face.gas_constant = (!spec.reactive).then_some(287.0);
+            }
+        }
         form(ui, "chemistry", free && spec.reactive, |ui| {
             choose(ui, "Chemistry", &mut spec.kinetics, Kinetics::ALL);
+            let names: Vec<&str> = mixtures().iter().map(|m| m.id.as_str()).collect();
+            let current = spec.chemistry.mixture.clone();
+            let mut name = current.as_str();
+            if choose(ui, "Mixture", &mut name, &names) {
+                spec.chemistry = gas(Some(name));
+            }
             number(ui, "Initial unburned fraction", &mut spec.fractions[0], true);
             let znd = spec.kinetics == Kinetics::Znd;
             number(ui, "Initial induction fraction", &mut spec.fractions[1], znd);
@@ -420,7 +432,7 @@ impl Desktop {
                     Boundary::StagnationInlet => {
                         face.total_pressure = Some(110000.0);
                         face.total_temperature = Some(300.0);
-                        face.gas_constant = Some(287.0);
+                        face.gas_constant = (!reactive).then_some(287.0);
                     }
                     _ => {}
                 }
@@ -434,6 +446,11 @@ impl Desktop {
             optional(ui, "Total pressure [Pa]", &mut face.total_pressure);
             optional(ui, "Total temperature [K]", &mut face.total_temperature);
             optional(ui, "Gas constant [J/(kg K)]", &mut face.gas_constant);
+            if kind == Boundary::StagnationInlet {
+                ui.label("One-way reservoir").on_hover_text("Closes against higher pressure");
+                ui.checkbox(&mut face.one_way, "");
+                ui.end_row();
+            }
             if kind == Boundary::PressureOutlet {
                 let mut backflow = face.backflow.is_some();
                 ui.label("Specify backflow");

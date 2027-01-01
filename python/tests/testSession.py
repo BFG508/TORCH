@@ -1,4 +1,4 @@
-"""Checkpoint/restart contracts and independent output readers."""
+"""Checkpoints, restarts and output files read independently."""
 
 import copy
 import json

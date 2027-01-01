@@ -1,4 +1,4 @@
-//! Canonical MUSCL finite volumes on uniform logical grids.
+//! MUSCL finite volumes on uniform logical grids.
 //!
 //! Every direction is swept in bundles of adjacent pencils. A bundle is
 //! copied to contiguous scratch arrays in which the neighbor along the
@@ -10,7 +10,7 @@ use crate::error::Result;
 use crate::exec::{Exec, Shared};
 use crate::flux::{hllc, rusanov};
 use crate::geometry::{Measure, Metrics, metric_source};
-use crate::physics::{Flux, Limiter, Point, conservative, mixture_gamma, primitive};
+use crate::physics::{Flux, Limiter, Point, conservative, primitive};
 use crate::transport::{Rates, State};
 
 /// Cells of one parallel task.
@@ -328,7 +328,7 @@ impl<'a> Fields<'a> {
     fn new(state: &'a State, c: &Config, exec: &Exec) -> Self {
         let n = state.cells();
         let nv = state.u.len();
-        let gamma = if c.reactive { state.q[0].iter().map(|&q| mixture_gamma(q)).collect() } else { vec![] };
+        let gamma = if c.reactive { state.q[0].iter().map(|&q| c.gas_gamma(q)).collect() } else { vec![] };
         let mut p = vec![vec![0.0; n]; nv];
         let shared = Shared::new(&mut p);
         exec.tasks(
@@ -602,7 +602,7 @@ pub fn conservative_state(c: &Config, p: &[Vec<f64>], q: &[Vec<f64>]) -> Vec<Vec
             point[v] = p[v][i];
         }
         point[4] = p[d + 1][i];
-        let gamma = if c.reactive { mixture_gamma(q[0][i]) } else { c.gamma };
+        let gamma = if c.reactive { c.gas_gamma(q[0][i]) } else { c.gamma };
         let value = conservative(&point, gamma);
         for v in 0..=d {
             u[v][i] = value[v];
@@ -617,7 +617,7 @@ pub fn primitive_fields(c: &Config, state: &State) -> Vec<Vec<f64>> {
     let d = c.dimension;
     let mut out = state.u.clone();
     for i in 0..state.cells() {
-        let gamma = if c.reactive { mixture_gamma(state.q[0][i]) } else { c.gamma };
+        let gamma = if c.reactive { c.gas_gamma(state.q[0][i]) } else { c.gamma };
         let p = primitive(&state.point(i), gamma);
         for v in 0..=d {
             out[v][i] = p[v];

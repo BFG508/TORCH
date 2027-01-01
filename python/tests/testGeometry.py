@@ -18,6 +18,7 @@ if __package__:
 else:
     import _bootstrap
 from cfdSolver import Simulation, exact_riemann
+from cfdSolver.torchChemistry import make_chemistry
 from cfdSolver.torchBoundaries import ghost
 from cfdSolver.torchFiniteVolume import rhs
 from cfdSolver.torchGeometry import Metrics, axes, map_points
@@ -210,7 +211,7 @@ class GeometryTests(unittest.TestCase):
             dict(type="pressure_outlet", pressure=90000.0),
             0,
             1,
-            False,
+            None,
         )
         anew = np.sqrt(gamma * outlet[-1] / outlet[0])
         np.testing.assert_allclose(outlet[-1], 90000.0)
@@ -230,7 +231,7 @@ class GeometryTests(unittest.TestCase):
                 dict(type="pressure_outlet", pressure=1.0),
                 0,
                 1,
-                False,
+                None,
             )[0],
             sup,
         )
@@ -241,7 +242,7 @@ class GeometryTests(unittest.TestCase):
             gas_constant=287.0,
         )
         inside = np.array([[1.2], [20.0], [101325.0]])
-        inlet, g, _ = ghost(inside, gamma, [], face, 0, -1, False)
+        inlet, g, _ = ghost(inside, gamma, [], face, 0, -1, None)
         speed = inlet[1]
         sound = np.sqrt(g * inlet[-1] / inlet[0])
         mach = speed / sound
@@ -261,7 +262,7 @@ class GeometryTests(unittest.TestCase):
         )
         # Choked reservoir limits the inflow Mach number to one.
         sonic, _, _ = ghost(
-            np.array([[1.0], [0.0], [1.0]]), gamma, [], face, 0, -1, False
+            np.array([[1.0], [0.0], [1.0]]), gamma, [], face, 0, -1, None
         )
         self.assertAlmostEqual(
             float(sonic[1, 0] / np.sqrt(1.4 * sonic[-1, 0] / sonic[0, 0])), 1.0
@@ -274,7 +275,7 @@ class GeometryTests(unittest.TestCase):
                 dict(type="pressure_outlet", pressure=101325.0),
                 0,
                 1,
-                False,
+                None,
             )
         back, _, q = ghost(
             np.array([[1.0], [-20.0], [101325.0]]),
@@ -288,7 +289,7 @@ class GeometryTests(unittest.TestCase):
             ),
             0,
             1,
-            True,
+            make_chemistry("h2_o2"),
         )
         np.testing.assert_array_equal(back[:, 0], [2.0, -30.0, 101325.0])
         self.assertEqual(q[0][0], 0.8)

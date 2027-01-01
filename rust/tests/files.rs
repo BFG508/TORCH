@@ -7,7 +7,7 @@ use torch_cfd::output;
 use torch_cfd::session::RunOptions;
 use torch_cfd::{Boundary, Simulation, physics::Flux};
 
-/// A folder that disappears with the test.
+/// A folder deleted when the test ends.
 struct Folder(PathBuf);
 
 impl Folder {

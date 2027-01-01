@@ -1,9 +1,8 @@
 """Language-neutral case files: build, run and report a simulation.
 
 A case is a JSON object described in ``spec/case.md``. The MATLAB
-function ``torchRun`` executes the same files and writes the same
-outputs, so a case is the portable unit of work between
-implementations, the command line and the desktop.
+function ``torchRun`` and the Rust program ``torch-rs`` run the same
+files and write the same outputs.
 """
 
 import json
@@ -12,6 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .torchChemistry import mixture_names
 from .torchPhysics import FLUXES, KINETIC_MODELS, LIMITERS
 
 CASE_FORMAT = "TORCH case"
@@ -24,6 +24,8 @@ SESSION_KEYS = (
     "flux",
     "reactive",
     "kinetic_model",
+    "mixture",
+    "chemistry",
     "max_steps",
     "geometry",
     "origins",
@@ -60,6 +62,8 @@ OUTPUT_KEYS = {
     "field",
     "slice_axis",
     "slice_index",
+    "probes",
+    "probes_csv",
 }
 DIAGNOSTIC_KEYS = {"riemann", "exit_face", "ambient_pressure"}
 
@@ -91,6 +95,7 @@ def validate_case(case):
         ("limiter", LIMITERS),
         ("flux", FLUXES),
         ("kinetic_model", KINETIC_MODELS),
+        ("mixture", mixture_names()),
     ):
         if key in case and case[key] not in allowed:
             raise ValueError(f"{key} must be one of {allowed}")
@@ -212,6 +217,8 @@ def write_outputs(session, case, report):
 
     outputs = case.get("outputs") or {}
     written = {}
+    if outputs.get("probes_csv") and outputs.get("probes"):
+        written["probes_csv"] = str(outputs["probes_csv"])
     if outputs.get("csv"):
         written["csv"] = write_csv(outputs["csv"], session)
     if outputs.get("vtk"):
@@ -255,9 +262,25 @@ def run_case(case, callback=None):
     """Build, run and report a case; return ``(session, report)``."""
     case = validate_case(case)
     outputs = case.get("outputs") or {}
+    from .torchAnalysis import Probes
+    from .torchDetonation import detonation_report
+
     session = build_session(case)
     start = time.perf_counter()
     try:
+        detonation = detonation_report(session)
+        probes = (
+            Probes(session, outputs["probes"])
+            if outputs.get("probes")
+            else None
+        )
+
+        def observe(current):
+            if probes:
+                probes.record(current)
+            if callback is not None:
+                callback(current)
+
         session.run(
             step_limit=case.get("stop_after_steps"),
             checkpoint=outputs.get("checkpoint"),
@@ -265,9 +288,15 @@ def run_case(case, callback=None):
             output_prefix=outputs.get("series"),
             output_every=outputs.get("output_every", 1),
             formats=tuple(outputs.get("formats", ("vtk", "xdmf"))),
-            callback=callback,
+            callback=observe,
         )
         report = case_report(session, case, time.perf_counter() - start)
+        if detonation:
+            report["detonation"] = detonation
+        if probes:
+            report["probes"] = probes.report()
+            if outputs.get("probes_csv"):
+                probes.write(outputs["probes_csv"])
         report["outputs"] = write_outputs(session, case, report)
     except BaseException:
         session.close()

@@ -1,6 +1,7 @@
 //! Reproducible step timings. They depend on the machine and never fail
 //! a check.
 
+use crate::chemistry::Chemistry;
 use crate::config::{Amr, Config, Geometry};
 use crate::error::{Result, invalid};
 use crate::presets::cell_centers;
@@ -44,6 +45,7 @@ fn session(p: &Problem, n: usize) -> Result<Simulation> {
     let (lengths, origins) = if curved { ([0.5, 1.0, 1.0], [0.5, 0.3, 0.0]) } else { ([1.0; 3], [0.0; 3]) };
     let mut c = Config::new(p.geometry, &vec![n; d], &lengths[..d], &origins[..d]);
     (c.reactive, c.t_end) = (p.reactive, 10.0);
+    c.chemistry = p.reactive.then(|| Chemistry::new(None, &Default::default())).transpose()?;
     let scale = if p.reactive { 1e6 } else { 1.0 };
     let pulse = |x: &[f64; 3]| {
         let position = (x[0] - origins[0]) / lengths[0];

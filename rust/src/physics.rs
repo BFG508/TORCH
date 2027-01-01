@@ -1,9 +1,10 @@
-//! Thermodynamics, point states and the reduced H2/O2 kinetics, in SI.
+//! Point states, numerical choices and the reaction step, in SI.
 //!
 //! Point functions use a fixed `[rho, a_1, a_2, a_3, last]` layout: the
 //! middle entries are velocities or momenta (zero on unused axes) and the
 //! last one is the pressure or the total energy.
 
+use crate::chemistry::Chemistry;
 use serde::{Deserialize, Serialize};
 
 /// Primitive or conservative state of one cell or face side.
@@ -12,12 +13,6 @@ pub type Point = [f64; 5];
 pub type Mix = [f64; 2];
 
 pub const FLOOR: f64 = 1e-12;
-const UNIVERSAL_GAS_CONSTANT: f64 = 8314.46; // J/(kmol K)
-const ARRHENIUS_GAS_CONSTANT: f64 = 8.314; // J/(mol K)
-const HEAT_RELEASE: f64 = 1.41584e8; // J/kg of reactant
-const ACTIVATION_ENERGY: f64 = 17.15 * 4184.0; // J/mol
-const PRE_EXPONENTIAL: f64 = 1.76e5; // 1/s
-const ZND_EXOTHERMIC_FACTOR: f64 = 5.0;
 
 /// Define an enum whose variants have fixed names in files and menus.
 macro_rules! named {
@@ -69,17 +64,6 @@ named!(
     Kinetics { Arrhenius = "arrhenius", Znd = "znd" }
 );
 
-/// Composition-dependent heat-capacity ratio.
-#[inline(always)]
-pub fn mixture_gamma(fraction: f64) -> f64 {
-    (4.5 - fraction) / (3.5 - fraction)
-}
-
-/// Mixture molar mass [kg/kmol] of the 2H2+O2 reactant and H2O.
-fn molar_mass(fraction: f64) -> f64 {
-    fraction * (2.0 / 3.0) * 2.016 + fraction * (1.0 / 3.0) * 32.0 + (1.0 - fraction) * 18.016
-}
-
 #[inline(always)]
 pub fn kinetic_energy(u: &Point) -> f64 {
     0.5 * (u[1] * u[1] + u[2] * u[2] + u[3] * u[3]) / u[0]
@@ -104,19 +88,31 @@ pub fn physical(u: &Point) -> bool {
     u[0] > FLOOR && u[4] - kinetic_energy(u) > FLOOR && u.iter().all(|v| v.is_finite())
 }
 
-fn reaction_rate(fraction: f64, rho: f64, internal: f64) -> f64 {
-    let pressure = ((mixture_gamma(fraction) - 1.0) * internal).max(FLOOR);
-    let kelvin = (pressure * molar_mass(fraction) / (rho.max(FLOOR) * UNIVERSAL_GAS_CONSTANT)).max(FLOOR);
-    PRE_EXPONENTIAL * (-ACTIVATION_ENERGY / (ARRHENIUS_GAS_CONSTANT * kelvin)).exp()
+/// Reaction rate at a fraction and internal energy density.
+fn reaction_rate(c: &Chemistry, fraction: f64, rho: f64, internal: f64) -> f64 {
+    let internal = internal.max(FLOOR);
+    let pressure = (c.gamma(fraction) - 1.0) * internal;
+    c.rate(c.temperature(rho.max(FLOOR), internal, fraction), pressure)
+}
+
+/// Fastest change [1/s] of a fraction, which limits the step when
+/// `reaction_cfl` is set.
+pub fn reaction_speed(c: &Chemistry, u: &Point, mix: Mix, model: Kinetics) -> f64 {
+    let rate = reaction_rate(c, mix[0], u[0], u[4] - kinetic_energy(u));
+    match model {
+        Kinetics::Arrhenius => rate * mix[0],
+        Kinetics::Znd if mix[1] > 0.0 => rate,
+        Kinetics::Znd => rate * mix[0] * c.exothermic_factor,
+    }
 }
 
 /// Advance the chemistry of one cell over `dt` with an exponential
 /// midpoint rule. Returns the released energy density and the new mixture.
 ///
-/// Arrhenius depletes the reactant at the reaction rate. The reduced ZND
-/// model first consumes the induction fraction at that rate and then
-/// releases heat five times faster.
-pub fn react(u: &Point, mix: Mix, dt: f64, model: Kinetics) -> (f64, Mix) {
+/// Arrhenius depletes the reactant at the reaction rate. The ZND model
+/// first consumes the induction fraction at that rate and then releases
+/// heat at `exothermic_factor` times it.
+pub fn react(c: &Chemistry, u: &Point, mix: Mix, dt: f64, model: Kinetics) -> (f64, Mix) {
     let rho = u[0];
     let internal = u[4] - kinetic_energy(u);
     let advance = |rate: f64, duration: f64| -> Mix {
@@ -124,13 +120,13 @@ pub fn react(u: &Point, mix: Mix, dt: f64, model: Kinetics) -> (f64, Mix) {
             Kinetics::Arrhenius => [mix[0] * (-rate * duration).exp(), mix[1]],
             Kinetics::Znd => {
                 let active = (duration - mix[1] / rate.max(1e-300)).max(0.0);
-                let fraction = mix[0] * (-ZND_EXOTHERMIC_FACTOR * rate * active).exp();
+                let fraction = mix[0] * (-c.exothermic_factor * rate * active).exp();
                 [fraction, (mix[1] - rate * duration).clamp(0.0, 1.0)]
             }
         }
     };
-    let released = |fraction: f64| HEAT_RELEASE * rho * (mix[0] - fraction);
-    let middle = advance(reaction_rate(mix[0], rho, internal), 0.5 * dt)[0];
-    let end = advance(reaction_rate(middle, rho, internal + released(middle)), dt);
+    let released = |fraction: f64| c.heat_release * rho * (mix[0] - fraction);
+    let middle = advance(reaction_rate(c, mix[0], rho, internal), 0.5 * dt)[0];
+    let end = advance(reaction_rate(c, middle, rho, internal + released(middle)), dt);
     (released(end[0]), end)
 }

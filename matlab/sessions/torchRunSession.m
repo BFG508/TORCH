@@ -94,13 +94,16 @@ c = s.config;
 assert(s.steps < c.max_steps, ...
     'Maximum steps reached before requested final time');
 dt = min(operator.dt(U0, Q0), c.t_end - s.time);
+if c.reactive
+    dt = min(dt, torchReaction('dt', U0, Q0, c));
+end
 for retry = 1:60
     assert(isfinite(dt) && dt > 0 && s.time + dt > s.time, ...
         'Integration stalled before requested final time');
     U = U0;
     Q = Q0;
     if c.reactive
-        [U, Q] = torchReaction(U0, Q0, dt/2, c.kinetic_model);
+        [U, Q] = torchReaction('advance', U0, Q0, c, dt/2);
         allowed = operator.dt(U, Q);
         if dt > allowed * (1 + 1e-12)
             dt = min(dt/2, allowed);
@@ -119,7 +122,7 @@ for retry = 1:60
     end
     if c.reactive
         transported = U(end, :);
-        [U, Q] = torchReaction(U, Q, dt/2, c.kinetic_model);
+        [U, Q] = torchReaction('advance', U, Q, c, dt/2);
         released = released + (U(end, :) - transported);
         source(end) = source(end) + sum(released .* operator.volume);
         assert(torchPhysicalState(U), ...

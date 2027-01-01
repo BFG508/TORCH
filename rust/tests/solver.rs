@@ -1,8 +1,9 @@
 //! Cases, configuration, conservation and analytic references.
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use torch_cfd::analysis::{ExactRiemann, convergence_study, exit_thrust, riemann_errors};
 use torch_cfd::case::Case;
+use torch_cfd::chemistry::Chemistry;
 use torch_cfd::physics::{Flux, react};
 use torch_cfd::presets::presets;
 use torch_cfd::verify::{self, Study};
@@ -15,8 +16,10 @@ fn build(value: Value) -> torch_cfd::Result<Simulation> {
 #[test]
 fn catalog_is_the_reference_copy() {
     let read = |path: &str| std::fs::read_to_string(path).unwrap();
-    assert_eq!(read("src/presets.json"), read("../spec/presets.json"));
-    assert_eq!(presets().len(), 15);
+    for name in ["presets.json", "mixtures.json"] {
+        assert_eq!(read(&format!("src/{name}")), read(&format!("../spec/{name}")));
+    }
+    assert_eq!(presets().len(), 17);
     for preset in presets() {
         build(json!({"preset": preset.id, "cells": vec![4; preset.dimension]})).unwrap();
     }
@@ -124,10 +127,11 @@ fn closed_domains_conserve_and_rest_stays_at_rest() {
 #[test]
 fn chemistry_releases_bounded_energy() {
     let u = [1.0, 0.0, 0.0, 0.0, 1e7];
+    let gas = Chemistry::new(Some("h2_air"), &Map::new()).unwrap();
     for model in torch_cfd::physics::Kinetics::ALL {
-        let (released, mix) = react(&u, [1.0, 0.1], 1e-5, *model);
+        let (released, mix) = react(&gas, &u, [1.0, 0.1], 1e-5, *model);
         assert!(released > 0.0 && (0.0..1.0).contains(&mix[0]) && (0.0..=0.1).contains(&mix[1]));
-        let (none, same) = react(&u, [0.0, 0.0], 1e-5, *model);
+        let (none, same) = react(&gas, &u, [0.0, 0.0], 1e-5, *model);
         assert_eq!((none, same[0]), (0.0, 0.0));
     }
 }

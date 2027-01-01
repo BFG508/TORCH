@@ -2,8 +2,8 @@ function report = torchBenchmark(varargin)
 %TORCHBENCHMARK Median step times of representative sessions.
 %   report = torchBenchmark('quick', true, 'workers', [1, 4], ...
 %       'steps', 5, 'repeats', 3, 'output', 'out/benchmark-matlab.json')
-%   The cases match python/torchBenchmark.py. Timings are informational:
-%   they depend on the machine and never fail a check.
+%   The cases match python/torchBenchmark.py. Timings depend on the
+%   machine and never fail a check.
 p = inputParser;
 addParameter(p, 'quick', false);
 addParameter(p, 'workers', 1);

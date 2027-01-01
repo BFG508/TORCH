@@ -1,5 +1,5 @@
 function varargout = torchFiniteVolume(action, U, Q, c, G, workers, dt)
-%TORCHFINITEVOLUME Canonical MUSCL finite volumes on uniform logical grids.
+%TORCHFINITEVOLUME MUSCL finite volumes on uniform logical grids.
 %   dt = torchFiniteVolume('dt', U, Q, c, G)
 %   [dU, dQ, boundary, source] = torchFiniteVolume('rhs', U, Q, c, G, workers)
 %   [U, Q, boundary, source] = ...
@@ -146,8 +146,7 @@ else
     g = reshape(g, shape);
     g = reshape(g(:, index, :), 1, []);
 end
-[P, g] = torchBoundaryGhost(P, g, zeros(0, size(P, 2)), face, k, side, ...
-    c.reactive);
+[P, g] = torchBoundaryGhost(P, g, zeros(0, size(P, 2)), face, k, side, c);
 speed = abs(P(k+1, :)) + sqrt(g .* P(end, :) ./ P(1, :));
 speed = reshape(speed, shape(1), 1, shape(3));
 end

@@ -2,25 +2,32 @@
 
 A session stores only the current conservative state, composition and
 integrated conservation balances, and advances one complete step at a
-time with the canonical finite-volume kernel (MUSCL reconstruction,
+time with the finite-volume kernel (MUSCL reconstruction,
 HLLC or Rusanov fluxes, SSPRK2 and Strang-split chemistry).
 """
 
 import copy
 import uuid
+import warnings
 from functools import cached_property
 
 import numpy as np
 
+from .torchChemistry import (
+    LEGACY,
+    make_chemistry,
+    mixture_gamma,
+    validate_chemistry,
+)
 from .torchPhysics import (
     FLUXES,
     KINETIC_MODELS,
     LIMITERS,
     conservative,
-    mixture_gamma,
     physical_state,
     primitive,
     react,
+    reaction_step,
 )
 
 DEFAULT_MAX_STEPS = 100000
@@ -87,6 +94,13 @@ def upgrade_config(config, adaptive=False):
         "wavespeed",
     ):
         c.pop(key, None)
+    if c["reactive"] and "chemistry" not in c:
+        warnings.warn(
+            "This file predates v3.0. It keeps its original chemistry, "
+            "whose heat release is about ten times too high",
+            stacklevel=3,
+        )
+        c["chemistry"] = dict(LEGACY)
     return c
 
 
@@ -114,7 +128,9 @@ class Simulation:
     axes are present) with components ``[rho, u_1..u_d, p]`` in
     the local coordinate basis. ``lengths`` and ``origins`` are in x,y,z
     order. ``boundaries`` follows
-    :func:`torchBoundaries.normalize_faces`.
+    :func:`torchBoundaries.normalize_faces`. Reactive gases take a
+    catalog ``mixture`` (hydrogen-oxygen by default) and a ``chemistry``
+    dict of parameters that replace its values.
     """
 
     def __init__(
@@ -130,6 +146,8 @@ class Simulation:
         flux="hllc",
         reactive=False,
         kinetic_model="arrhenius",
+        mixture=None,
+        chemistry=None,
         lambda_init=None,
         beta_init=None,
         max_steps=DEFAULT_MAX_STEPS,
@@ -167,6 +185,10 @@ class Simulation:
             kinetic_model=kinetic_model,
             max_steps=max_steps,
         )
+        if reactive:
+            self.config["chemistry"] = make_chemistry(mixture, chemistry)
+        elif mixture is not None or chemistry:
+            raise ValueError("A mixture requires reactive chemistry")
         from .torchGeometry import validate_geometry
 
         validate_geometry(self.config)
@@ -247,7 +269,7 @@ class Simulation:
             or dim not in (1, 2, 3)
         ):
             raise ValueError("Invalid dimension")
-        unknown = set(c) - set(CONFIG_KEYS) - {"amr"}
+        unknown = set(c) - set(CONFIG_KEYS) - {"amr", "chemistry"}
         if unknown:
             raise ValueError(f"Unknown configuration keys {sorted(unknown)}")
         for key in ("counts_xyz", "lengths_xyz", "origins_xyz"):
@@ -257,6 +279,10 @@ class Simulation:
             c["lengths_xyz"], c["counts_xyz"], c["cfl"], c["t_end"]
         )
         validate_geometry(c)
+        if bool(c["reactive"]) != ("chemistry" in c):
+            raise ValueError("Exactly the reactive runs need a chemistry")
+        if c["reactive"]:
+            c["chemistry"] = validate_chemistry(c["chemistry"])
         c["face_boundaries"] = normalize_faces(c, c["face_boundaries"])
         if not np.isfinite(c["gamma"]) or c["gamma"] <= 1:
             raise ValueError("gamma must be finite and greater than one")
@@ -304,7 +330,7 @@ class Simulation:
     def gamma(self):
         """Heat-capacity ratio: scalar if inert, else per cell."""
         return (
-            mixture_gamma(self.lam)
+            mixture_gamma(self.lam, self.config["chemistry"])
             if self.config["reactive"]
             else self.config["gamma"]
         )
@@ -377,7 +403,12 @@ class Simulation:
     def _react(self, state, fractions, dt):
         lam, beta = (*fractions, None)[:2]
         state, lam, beta = react(
-            state, lam, beta, dt, self.config["kinetic_model"]
+            state,
+            lam,
+            beta,
+            dt,
+            self.config["chemistry"],
+            self.config["kinetic_model"],
         )
         return state, [lam] if beta is None else [lam, beta]
 
@@ -397,6 +428,9 @@ class Simulation:
             )
         start, initial = self.state, self.fractions
         dt = min(self._stable_dt(start, initial), c["t_end"] - self.time)
+        if c["reactive"]:
+            lam, beta = (*initial, None)[:2]
+            dt = min(dt, reaction_step(start, lam, beta, c["chemistry"]))
         for _ in range(60):
             if not np.isfinite(dt) or dt <= 0 or self.time + dt == self.time:
                 raise RuntimeError(
@@ -518,15 +552,21 @@ class Simulation:
     @classmethod
     def preset(cls, name, counts=None, *, lengths=None, **options):
         """Create a session from a catalog preset, x,y,z counts."""
-        from .torchPresets import preset_options, preset_primitive
+        from .torchPresets import preset_options, preset_state
 
-        p = preset_primitive(name, counts, lengths, options.get("origins"))
+        p, fraction = preset_state(
+            name, counts, lengths, options.get("origins")
+        )
         defaults = preset_options(name)
         if "boundaries" in options and isinstance(
             options["boundaries"], dict
         ):
             defaults["boundaries"].update(options.pop("boundaries"))
         defaults.update(options)
+        if not defaults["reactive"] and "mixture" not in options:
+            defaults["mixture"] = None
+        if defaults["reactive"] and defaults.get("lambda_init") is None:
+            defaults["lambda_init"] = fraction
         from .torchPresets import get_preset
 
         lengths = (

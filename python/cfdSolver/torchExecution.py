@@ -15,7 +15,7 @@ def validate_workers(workers):
 
 
 class Execution:
-    """Lazy thread pool; ordered results and at most workers live tasks.
+    """Ordered results from a thread pool created on first use.
     """
 
     def __init__(self, workers=1):

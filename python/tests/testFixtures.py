@@ -76,6 +76,10 @@ class FixtureTests(unittest.TestCase):
             (ROOT / "python/cfdSolver/presets.json").read_bytes(),
             (ROOT / "spec/presets.json").read_bytes(),
         )
+        self.assertEqual(
+            (ROOT / "python/cfdSolver/mixtures.json").read_bytes(),
+            (ROOT / "spec/mixtures.json").read_bytes(),
+        )
 
 
 if __name__ == "__main__":

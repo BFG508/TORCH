@@ -47,7 +47,7 @@ def face_values(mesh, state, fractions, config, reconstruct=True):
                 face,
                 k,
                 side,
-                varying,
+                config.get("chemistry"),
             )
             outer[:, ids] = pp
             if varying:
@@ -60,8 +60,9 @@ def face_values(mesh, state, fractions, config, reconstruct=True):
         _, change_l, change_r = mesh.gradients(p, left, right)
         left += change_l
         right += change_r
-        # A wall reflects the reconstructed interior state, maintaining
-        # exactly zero mass/energy/species flux even on fine wall faces.
+        # A wall reflects the reconstructed interior state, so mass,
+        # energy and species fluxes vanish exactly, also on fine wall
+        # faces.
         for k, ids, outer, inner in walls:
             outer[:, ids] = inner[:, ids]
             outer[k + 1, ids] *= -1
@@ -195,7 +196,7 @@ def _prolong(mesh, state, gradient, ids, config):
 
 
 def remesh(mesh, state, fractions, config, refine=None, coarsen=True):
-    """Transactional sibling coarsening and face-balanced refinement."""
+    """Coarsen and refine with 2:1 balance in one transaction."""
     options, levels = config["amr"], mesh.levels
     left, right, gl, gr, _, _ = face_values(
         mesh, state, fractions, config, False

@@ -8,7 +8,7 @@ known = {'dimension', 'counts_xyz', 'lengths_xyz', 'origins_xyz', ...
 missing = setdiff(known, fieldnames(c));
 assert(isempty(missing), 'Missing configuration keys: %s', ...
     strjoin(missing, ', '));
-unknown = setdiff(fieldnames(c), [known, {'amr'}]);
+unknown = setdiff(fieldnames(c), [known, {'amr', 'chemistry'}]);
 assert(isempty(unknown), 'Unknown configuration keys: %s', ...
     strjoin(unknown, ', '));
 d = c.dimension;
@@ -39,6 +39,11 @@ assert(isscalar(c.reactive) && any(c.reactive == [0, 1]), ...
 c.reactive = logical(c.reactive);
 assert(number(c.max_steps) && c.max_steps >= 1 ...
     && c.max_steps == fix(c.max_steps), 'Invalid maximum steps');
+assert(c.reactive == isfield(c, 'chemistry'), ...
+    'Exactly the reactive runs need a chemistry');
+if c.reactive
+    c.chemistry = torchChemistry(c.chemistry);
+end
 c.face_boundaries = torchBoundaryFaces(c, c.face_boundaries);
 if isfield(c, 'amr')
     c.amr = torchAdaptiveOptions(c.amr);

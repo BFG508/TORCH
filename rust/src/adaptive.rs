@@ -7,7 +7,7 @@ use crate::exec::Exec;
 use crate::flux::{hllc, rusanov};
 use crate::geometry::{Corner, metric_source, volume};
 use crate::mesh::{Key, LeafMesh, child_offsets, dot};
-use crate::physics::{Flux, Mix, Point, conservative, mixture_gamma, physical, primitive};
+use crate::physics::{Flux, Mix, Point, conservative, physical, primitive};
 use crate::transport::{Rates, State};
 use std::collections::BTreeMap;
 
@@ -19,7 +19,7 @@ struct Sides {
 }
 
 fn gamma(c: &Config, mix: &Mix) -> f64 {
-    if c.reactive { mixture_gamma(mix[0]) } else { c.gamma }
+    c.gas_gamma(mix[0])
 }
 
 /// Limited slopes of one leaf, `[direction][component]`.

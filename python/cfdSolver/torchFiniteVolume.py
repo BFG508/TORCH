@@ -1,26 +1,25 @@
 """Metric-aware MUSCL finite volumes with SSPRK2 and face boundaries.
 
-This is TORCH's canonical uniform-grid kernel for every dimension and
-geometry. Primitive reconstruction is second order on uniform logical
-grids, the normal flux is HLLC or Rusanov and conservative species are
-transported first order. A failed stage retries with constant
-reconstruction.
+Uniform grids of every dimension and geometry use this kernel. Primitive
+reconstruction is second order on uniform logical grids, the normal flux
+is HLLC or Rusanov and conservative species are transported first order.
+A failed stage retries with constant reconstruction.
 
 Each coordinate direction is swept in blocks of about ``BLOCK_CELLS``
-cells. Blocks keep all work arrays in the processor cache and are the
-unit of threaded execution. Their size never depends on the number of
-workers, so results are identical for any worker count.
+cells. All work arrays of a block fit in the processor cache, and each
+thread takes one block at a time. The block size never depends on the
+number of workers, so neither do the results.
 """
 
 import numpy as np
 
 from .torchBoundaries import ghost
+from .torchChemistry import mixture_gamma
 from .torchExecution import Execution
 from .torchFlux import flux_function
 from .torchGeometry import Metrics
 from .torchPhysics import (
     conservative,
-    mixture_gamma,
     physical_state,
     primitive,
 )
@@ -31,7 +30,9 @@ BLOCK_CELLS = 8192
 
 
 def _gamma(fractions, c):
-    return mixture_gamma(fractions[0]) if c["reactive"] else c["gamma"]
+    if not c["reactive"]:
+        return c["gamma"]
+    return mixture_gamma(fractions[0], c["chemistry"])
 
 
 def limited(a, b, name):
@@ -101,7 +102,7 @@ def _pad(p, gamma, fractions, c, direction):
         qs = [q[:, index] for q in fractions]
         if not periodic:
             plane, g, qs = ghost(
-                plane, g, qs, face, direction, side, c["reactive"]
+                plane, g, qs, face, direction, side, c.get("chemistry")
             )
         pp[:, :, target] = plane
         if varying:
@@ -235,7 +236,7 @@ def cfl_dt(state, lam, c, metrics=None):
                 continue
             g = gamma.reshape(shape)[:, index] if c["reactive"] else gamma
             pf, gf, _ = ghost(
-                pv[:, :, index], g, [], face, d, side, c["reactive"]
+                pv[:, :, index], g, [], face, d, side, c.get("chemistry")
             )
             speed[:, target] = abs(pf[d + 1]) + np.sqrt(gf * pf[-1] / pf[0])
         weighted = np.maximum(speed[:, :-1], speed[:, 1:])

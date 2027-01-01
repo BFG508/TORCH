@@ -1,12 +1,15 @@
 """Exact references, error norms, conservation and exit diagnostics.
 
-Every function works on sessions from any language's checkpoints and
-has a MATLAB counterpart with the same name in camel case
-(``torchExactRiemann``, ``torchErrorNorms``, ...).
+Every function works on sessions from any language's checkpoints. The
+MATLAB functions have the same names in camel case, such as
+``torchExactRiemann``.
 """
+
+from pathlib import Path
 
 import numpy as np
 
+from .torchGeometry import coordinates, map_points
 from .torchPhysics import primitive
 
 
@@ -376,3 +379,103 @@ def exit_thrust(session, face="y_max", ambient_pressure=101325.0):
     return float(
         np.sum((layer[0] * normal**2 + layer[-1] - ambient_pressure) * area)
     )
+
+
+class Probes:
+    """Time histories of the cells that contain fixed points.
+
+    ``points`` are logical coordinates in x,y,z order. A wave arrives
+    when the pressure first reaches twice its initial value; the time is
+    interpolated between steps.
+    """
+
+    def __init__(self, session, points):
+        c = session.config
+        self.points = np.array(points, dtype=float)
+        if self.points.ndim == 1 and c["dimension"] == 1:
+            self.points = self.points[:, None]
+        low = np.array(c["origins_xyz"])
+        high = low + c["lengths_xyz"]
+        if (
+            self.points.ndim != 2
+            or self.points.shape[1] != c["dimension"]
+            or not np.all((self.points >= low) & (self.points < high))
+        ):
+            raise ValueError("Probes need one point inside the domain each")
+        self.config = c
+        self.rows = []
+        self.arrival = [None] * len(self.points)
+        self.record(session)
+
+    def _cells(self, session):
+        c = session.config
+        counts = np.array(c["counts_xyz"])
+        place = (self.points - c["origins_xyz"]) / c["lengths_xyz"] * counts
+        if not hasattr(session, "mesh"):
+            index = np.minimum(place.astype(int), counts - 1)
+            return np.ravel_multi_index(tuple(index.T[::-1]), counts[::-1])
+        keys = session.mesh.keys
+        scale = 2.0 ** keys[:, :1]
+        return [
+            int(np.flatnonzero((keys[:, 1:] == np.floor(x * scale)).all(1))[0])
+            for x in place
+        ]
+
+    def record(self, session):
+        """Store the current state at every point."""
+        cells = self._cells(session)
+        p = session.primitive.reshape(len(session.state), -1)[:, cells]
+        q = [f.reshape(1, -1)[:, cells] for f in session.fractions]
+        row = session.time, np.concatenate((p, *q))
+        for k, arrived in enumerate(self.arrival):
+            if arrived is None and self.rows:
+                level = 2 * self.rows[0][1][self.config["dimension"] + 1, k]
+                time, old = self.rows[-1]
+                before = old[self.config["dimension"] + 1, k]
+                now = p[-1, k]
+                if now >= level:
+                    self.arrival[k] = float(
+                        time
+                        + (row[0] - time) * (level - before) / (now - before)
+                    )
+        self.rows.append(row)
+
+    def report(self):
+        """Peak pressures, arrivals and speeds between the points."""
+        pressure = np.array(
+            [v[self.config["dimension"] + 1] for _, v in self.rows]
+        )
+        place = np.zeros((len(self.points), 3))
+        place[:, : self.points.shape[1]] = self.points
+        place = map_points(self.config, place)
+        speeds = []
+        for k in range(len(self.points) - 1):
+            first, second = self.arrival[k: k + 2]
+            distance = float(np.linalg.norm(place[k + 1] - place[k]))
+            valid = None not in (first, second) and first != second
+            speeds.append(
+                distance / abs(second - first) if valid else None
+            )
+        return dict(
+            points=self.points.tolist(),
+            peak_pressure=pressure.max(axis=0).tolist(),
+            arrival_time=self.arrival,
+            wave_speed=speeds,
+        )
+
+    def write(self, path):
+        """CSV with one row per step and point."""
+        names = ["u_" + a for a in coordinates(self.config)]
+        names = ["time", "probe", "rho", *names, "p", "lambda", "beta"]
+        width = 2 + len(self.rows[0][1])
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("w", encoding="utf-8") as handle:
+            handle.write(",".join(names[:width]) + "\n")
+            for time, values in self.rows:
+                for k in range(len(self.points)):
+                    cells = [f"{v:.17g}" for v in values[:, k]]
+                    handle.write(
+                        ",".join([f"{time:.17g}", str(k), *cells]) + "\n"
+                    )
+        return str(path)

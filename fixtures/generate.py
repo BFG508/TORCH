@@ -3,9 +3,36 @@
     python fixtures/generate.py
 
 Run it only after an intended numerical change, and review the diff.
-``cases.json`` holds portable cases with their expected results; the
-files in ``checkpoints`` are the same cases paused at their first stage.
-See ``fixtures/README.md``.
+
+``cases.json`` holds small portable cases (``input``) with their
+``stages``: time, steps, state, fractions, balances and leaves after 3
+steps. Reactive cases also hold their ideal ``detonation``. The cases
+with a second stage, after 6 steps, have checkpoints saved after 3 steps
+as ``checkpoints/<implementation>_<case>.h5``. Every implementation must
+continue all of them. Tolerances are 1e-11 of the largest value of each
+component.
+
+``legacy`` holds checkpoints written by v1.1 to v2.0; ``*_plus3.h5`` is
+the same run three steps later in v2.0. They are never regenerated.
+
+This script writes the Python checkpoints. For Rust, in ``rust/``::
+
+    cargo test --test fixtures write_checkpoints -- --ignored
+
+For MATLAB::
+
+    addpath('matlab'); setupTorch;
+    records = jsondecode(fileread('fixtures/cases.json'));
+    if isstruct(records), records = num2cell(records); end
+    for k = 1:numel(records)
+        if numel(records{k}.stages) == 2
+            c = records{k}.input;
+            c.stop_after_steps = 3;
+            c.outputs.checkpoint = ['fixtures/checkpoints/matlab_' ...
+                records{k}.name '.h5'];
+            torchRun(c);
+        end
+    end
 """
 
 import json
@@ -16,6 +43,8 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT.parent / "python"))
 
 from cfdSolver.torchCase import build_session  # noqa: E402
+from cfdSolver.torchChemistry import mixture_names  # noqa: E402
+from cfdSolver.torchDetonation import detonation_report  # noqa: E402
 from cfdSolver.torchPhysics import LIMITERS  # noqa: E402
 from cfdSolver.torchPresets import get_preset, preset_names  # noqa: E402
 
@@ -82,6 +111,21 @@ def cases():
             y_max="periodic",
         ),
     )
+    for name in mixture_names():
+        ideal = name == "ideal"
+        yield "mixture_" + name, dict(
+            template=dict(
+                name="radial_blast",
+                density=1.0 if ideal else 0.5,
+                pressure=1.0 if ideal else 1e5,
+            ),
+            cells=[24],
+            lengths=[1e-3],
+            t_end=1e-3,
+            reactive=True,
+            mixture=name,
+            chemistry=dict(reaction_cfl=0.1),
+        )
     yield "adaptive_2d", dict(
         preset="explosion_2d", cells=[8, 8], adaptive=dict(max_level=2)
     )
@@ -130,13 +174,17 @@ def main():
     (ROOT / "checkpoints").mkdir(exist_ok=True)
     for name, case in cases():
         session = build_session(case)
+        record = dict(name=name, input=case)
+        detonation = detonation_report(session)
+        if detonation:
+            record["detonation"] = detonation
         session.run(step_limit=3)
         stages = [stage(session)]
         if name in CHECKPOINTS:
             session.save(ROOT / "checkpoints" / f"python_{name}.h5")
             session.run(step_limit=3)
             stages.append(stage(session))
-        records.append(dict(name=name, input=case, stages=stages))
+        records.append(dict(record, stages=stages))
     lines = ",\n".join(json.dumps(r, allow_nan=False) for r in records)
     (ROOT / "cases.json").write_text("[\n" + lines + "\n]\n")
     print(f"{len(records)} cases")

@@ -44,7 +44,7 @@ for k = 1:3
 end
 assert(all(s.mesh.levels == 0));
 
-% The capacity defers refinement as a whole.
+% A refinement above the capacity is deferred completely.
 s = torchPresetSession('explosion_2d', [12, 12], ...
     'adaptive', struct('max_level', 2, 'max_cells', 160));
 assert(s.budget_limited && numel(s.mesh.levels) <= 160);

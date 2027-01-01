@@ -6,7 +6,9 @@ function s = torchCreateSession(P, lengths, varargin)
 %
 %   Options: cfl (0.4), gamma (1.4), boundaries ([], see torchBoundaryFaces),
 %   limiter ('VanLeer'), flux ('hllc' or 'rusanov'), reactive (false),
-%   kinetic_model ('arrhenius' or 'znd'), lambda_init and beta_init (1),
+%   kinetic_model ('arrhenius' or 'znd'), mixture ('h2_o2', see
+%   torchMixture), chemistry (struct of parameters that replace those of
+%   the mixture, see torchChemistry), lambda_init and beta_init (1),
 %   max_steps, geometry ('cartesian'), origins, workers (1) and adaptive
 %   (true or a torchAdaptiveOptions struct).
 p = inputParser;
@@ -18,6 +20,8 @@ addParameter(p, 'limiter', 'VanLeer');
 addParameter(p, 'flux', 'hllc');
 addParameter(p, 'reactive', false);
 addParameter(p, 'kinetic_model', 'arrhenius');
+addParameter(p, 'mixture', '');
+addParameter(p, 'chemistry', []);
 addParameter(p, 'lambda_init', []);
 addParameter(p, 'beta_init', []);
 addParameter(p, 'max_steps', 100000);
@@ -42,6 +46,13 @@ c = struct('dimension', d, 'counts_xyz', shape(end:-1:2), ...
     'reactive', o.reactive, 'kinetic_model', o.kinetic_model, ...
     'max_steps', o.max_steps);
 c.face_boundaries = o.boundaries;
+if isequal(o.reactive, true)
+    c.chemistry = torchChemistry(o.mixture, o.chemistry);
+else
+    assert(isempty(o.mixture) && (isempty(o.chemistry) ...
+        || isempty(fieldnames(o.chemistry))), ...
+        'A mixture requires reactive chemistry');
+end
 c = torchValidateConfig(c);
 torchSessionGrid(c);
 torchWorkers(o.workers);

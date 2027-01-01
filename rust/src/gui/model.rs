@@ -1,6 +1,7 @@
 //! Inputs of the setup form, independent of the window.
 
 use crate::case::{Case, apply_boundaries};
+use crate::chemistry::{Chemistry, mixtures};
 use crate::config::{Amr, Boundary, Config, Face, Geometry, face_keys};
 use crate::error::Result;
 use crate::physics::{Flux, Kinetics, Limiter};
@@ -27,6 +28,7 @@ pub struct Spec {
     pub flux: Flux,
     pub reactive: bool,
     pub kinetics: Kinetics,
+    pub chemistry: Chemistry,
     pub fractions: [f64; 2],
     pub density: f64,
     pub pressure: f64,
@@ -51,6 +53,11 @@ pub fn initial_names(dimension: usize, geometry: Geometry) -> Vec<&'static str> 
     let fits = |t: &&TemplateName| **t != TemplateName::RotatingEquilibrium || azimuth.is_some();
     names.extend(TemplateName::ALL.iter().filter(fits).map(|t| t.name()));
     names
+}
+
+/// A mixture of the catalog.
+pub fn gas(name: Option<&str>) -> Chemistry {
+    Chemistry::new(name, &Map::new()).expect("valid embedded catalog")
 }
 
 fn fill<T: Copy>(target: &mut [T; 3], values: &[T]) {
@@ -85,6 +92,7 @@ impl Spec {
             flux: Flux::Hllc,
             reactive: false,
             kinetics: Kinetics::Arrhenius,
+            chemistry: gas(None),
             fractions: [1.0; 2],
             density: 1.0,
             pressure: 101325.0,
@@ -114,6 +122,7 @@ impl Spec {
         self.origins = [0.0; 3];
         (self.t_end, self.cfl, self.limiter) = (p.t_end, p.cfl, p.limiter);
         (self.gamma, self.reactive) = (p.gamma, p.reactive);
+        self.chemistry = gas(p.mixture.as_deref());
     }
 
     /// Names of the active axes.
@@ -142,6 +151,7 @@ impl Spec {
             flux: c.flux,
             reactive: c.reactive,
             kinetics: c.kinetic_model,
+            chemistry: c.chemistry.clone().unwrap_or_else(|| gas(None)),
             edits: c.face_boundaries.iter().cloned().enumerate().collect(),
             workers: session.exec.workers(),
             adaptive: c.amr.is_some(),
@@ -198,6 +208,9 @@ impl Spec {
             rotation: self.rotation,
         });
         let znd = self.reactive && self.kinetics == Kinetics::Znd;
+        let known = mixtures().iter().any(|m| m.id == self.chemistry.mixture);
+        let Value::Object(mut chemistry) = serde_json::to_value(&self.chemistry)? else { unreachable!() };
+        chemistry.retain(|key, _| key != "mixture" && (!known || key == "reaction_cfl"));
         Ok(Case {
             format: Some("TORCH case".into()),
             version: Some(1),
@@ -215,7 +228,10 @@ impl Spec {
             flux: Some(self.flux),
             reactive: Some(self.reactive),
             kinetic_model: Some(self.kinetics),
-            lambda: self.reactive.then_some(self.fractions[0]),
+            mixture: (self.reactive && known).then(|| self.chemistry.mixture.clone()),
+            chemistry: self.reactive.then_some(chemistry),
+            // A preset may hold burned gas.
+            lambda: (self.reactive && self.fractions[0] != 1.0).then_some(self.fractions[0]),
             beta: znd.then_some(self.fractions[1]),
             adaptive: self.adaptive.then(|| self.amr.clone()),
             workers: Some(self.workers),

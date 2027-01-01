@@ -16,7 +16,8 @@ end
 out = struct('checkpoint', '', 'checkpoint_every', 0, 'series', '', ...
     'output_every', 1, 'formats', {{'vtk', 'xdmf'}}, 'csv', '', ...
     'report', '', 'vtk', '', 'xdmf', '', 'figure', '', ...
-    'field', 'Pressure', 'slice_axis', 'z', 'slice_index', []);
+    'field', 'Pressure', 'slice_axis', 'z', 'slice_index', [], ...
+    'probes', [], 'probes_csv', '');
 out = merge(out, case_, 'outputs');
 diagnostics = struct('riemann', false, 'exit_face', '', ...
     'ambient_pressure', 101325);
@@ -25,11 +26,17 @@ limit = Inf;
 if isfield(case_, 'stop_after_steps')
     limit = case_.stop_after_steps;
 end
+detonation = torchDetonationReport(s);
+after = callback;
+if ~isempty(out.probes)
+    probes = torchProbes('start', s, out.probes);
+    after = @follow;
+end
 start = tic;
 s = torchRunSession(s, 'step_limit', limit, 'checkpoint', out.checkpoint, ...
     'checkpoint_every', out.checkpoint_every, 'output_prefix', out.series, ...
     'output_every', out.output_every, ...
-    'formats', reshape(cellstr(out.formats), 1, []), 'callback', callback);
+    'formats', reshape(cellstr(out.formats), 1, []), 'callback', after);
 
 report = struct('format', 'TORCH report', 'version', 1, ...
     'implementation', 'matlab', 'case', case_, 'config', s.config, ...
@@ -50,7 +57,17 @@ if ~isempty(diagnostics.exit_face)
             diagnostics.ambient_pressure));
 end
 
+if ~isempty(detonation)
+    report.detonation = detonation;
+end
 written = struct;
+if ~isempty(out.probes)
+    report.probes = torchProbes('report', probes);
+    if ~isempty(out.probes_csv)
+        torchProbes('write', probes, out.probes_csv);
+        written.probes_csv = out.probes_csv;
+    end
+end
 for key = {'csv', 'vtk', 'xdmf'}
     path = out.(key{1});
     if ~isempty(path)
@@ -72,9 +89,23 @@ if ~isempty(out.figure)
 end
 report.outputs = written;
 if ~isempty(out.report)
-    torchAtomicText(out.report, jsonencode(report));
+    file = report;
+    if isfield(file, 'probes')      % lists also for a single value
+        file.probes = structfun(@num2cell, file.probes, ...
+            'UniformOutput', false);
+        file.probes.points = cellfun(@num2cell, ...
+            num2cell(report.probes.points, 2), 'UniformOutput', false);
+    end
+    torchAtomicText(out.report, jsonencode(file));
     report.outputs.report = out.report;
 end
+
+    function follow(current)
+        probes = torchProbes('record', probes, current);
+        if ~isempty(callback)
+            callback(current);
+        end
+    end
 end
 
 function defaults = merge(defaults, case_, key)

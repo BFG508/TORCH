@@ -52,6 +52,7 @@ spec = struct('dimension', d, 'geometry', geometry, 'counts', counts{d}, ...
     'lengths', lengths, 'origins', origins, 'preset', 'uniform', ...
     't_end', 1e-4, 'cfl', 0.4, 'gamma', 1.4, 'limiter', 'VanLeer', ...
     'flux', 'hllc', 'reactive', false, 'kinetic_model', 'arrhenius', ...
+    'mixture', 'h2_o2', 'chemistry', struct, ...
     'density', 1, 'pressure', 101325, 'velocities', zeros(1, d), ...
     'rotation', 20, 'fraction', 1, 'beta', 1, 'face_edits', struct, ...
     'workers', 1, 'adaptive', false, 'amr', torchAdaptiveOptions());
@@ -82,7 +83,11 @@ end
 p = torchPreset(name);
 values = struct('counts', p.cells(:)', 'lengths', p.lengths(:)', ...
     'origins', zeros(1, p.dimension), 't_end', p.t_end, 'cfl', p.cfl, ...
-    'limiter', p.limiter, 'gamma', p.gamma, 'reactive', p.reactive);
+    'limiter', p.limiter, 'gamma', p.gamma, 'reactive', p.reactive, ...
+    'mixture', 'h2_o2');
+if ~isempty(p.mixture)
+    values.mixture = p.mixture;
+end
 end
 
 function out = faces(spec)
@@ -119,7 +124,15 @@ out = struct('format', 'TORCH case', 'version', 1, 'cells', spec.counts, ...
     'reactive', spec.reactive, 'kinetic_model', spec.kinetic_model, ...
     'workers', spec.workers);
 if spec.reactive
-    out.lambda = spec.fraction;
+    if spec.fraction ~= 1       % a preset may hold burned gas
+        out.lambda = spec.fraction;
+    end
+    if any(strcmp(spec.mixture, torchMixture()))
+        out.mixture = spec.mixture;
+    end
+    if ~isempty(fieldnames(spec.chemistry))
+        out.chemistry = spec.chemistry;
+    end
     if strcmp(spec.kinetic_model, 'znd')
         out.beta = spec.beta;
     end
@@ -146,6 +159,19 @@ spec.origins = c.origins_xyz;
 for key = {'t_end', 'cfl', 'gamma', 'limiter', 'flux', 'reactive', ...
         'kinetic_model'}
     spec.(key{1}) = c.(key{1});
+end
+if c.reactive
+    % Only the parameters that the catalog does not give.
+    spec.mixture = 'custom';
+    spec.chemistry = rmfield(c.chemistry, 'mixture');
+    if any(strcmp(c.chemistry.mixture, torchMixture()))
+        spec.mixture = c.chemistry.mixture;
+        limit = c.chemistry.reaction_cfl;
+        spec.chemistry = struct;
+        if limit > 0
+            spec.chemistry.reaction_cfl = limit;
+        end
+    end
 end
 spec.workers = s.workers;
 spec.adaptive = isfield(s, 'mesh');

@@ -2,7 +2,7 @@
 
 use crate::config::{Boundary, Config, Face};
 use crate::error::{Result, invalid};
-use crate::physics::{Mix, Point, mixture_gamma};
+use crate::physics::{Mix, Point};
 
 /// Exterior state of a face from the adjacent interior state. Periodic
 /// faces are wrapped by the caller.
@@ -17,7 +17,7 @@ pub fn ghost(
     let face = &c.face_boundaries[2 * direction + high as usize];
     let normal = direction + 1;
     let side = if high { 1.0 } else { -1.0 };
-    let incoming = || (if c.reactive { mixture_gamma(face.mix()[0]) } else { gamma }, face.mix());
+    let incoming = || (c.gas_gamma(face.mix()[0]), face.mix());
     let mut out = *p;
     match face.kind {
         Boundary::Outflow | Boundary::Periodic => {}
@@ -28,6 +28,13 @@ pub fn ghost(
         }
         Boundary::StagnationInlet => {
             let (g, q) = incoming();
+            if face.one_way {
+                if p[4] >= face.total_pressure.unwrap() {
+                    out[normal] = -p[normal];
+                    return Ok((out, gamma, mix));
+                }
+                return Ok((one_way(face, p, g, normal, side), g, q));
+            }
             return Ok((reservoir(face, p, gamma, g, normal, side)?, g, q));
         }
         Boundary::PressureOutlet => {
@@ -55,7 +62,21 @@ pub fn ghost(
     Ok((out, gamma, mix))
 }
 
-/// Isentropic inflow from a reservoir, choked at Mach one.
+/// Isentropic expansion of a reservoir to the interior pressure, at most
+/// choked.
+fn one_way(face: &Face, p: &Point, g: f64, normal: usize, side: f64) -> Point {
+    let total = face.total_pressure.unwrap();
+    let power = g / (g - 1.0);
+    let throat = p[4].max(total * (2.0 / (g + 1.0)).powf(power)).min(total);
+    let heat = face.gas_constant.unwrap() * face.total_temperature.unwrap();
+    let ratio = (throat / total).powf(1.0 / power);
+    let mut out = [throat / (heat * ratio), 0.0, 0.0, 0.0, throat];
+    out[normal] = -side * (2.0 * power * heat * (1.0 - ratio)).sqrt();
+    out
+}
+
+/// Inflow from a reservoir along the interior characteristic, choked at
+/// Mach one.
 fn reservoir(face: &Face, p: &Point, gamma: f64, g: f64, normal: usize, side: f64) -> Result<Point> {
     let sound = (gamma * p[4] / p[0]).sqrt();
     let invariant = -side * p[normal] - 2.0 * sound / (gamma - 1.0);

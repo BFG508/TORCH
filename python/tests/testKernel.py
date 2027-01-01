@@ -1,4 +1,4 @@
-"""Physics, fluxes and the canonical finite-volume kernel."""
+"""Physics, fluxes and the finite-volume kernel."""
 
 import copy
 import unittest
@@ -19,6 +19,7 @@ from cfdSolver import (
     exact_riemann,
     exit_thrust,
     get_preset,
+    make_chemistry,
     mixture_gamma,
     physical_state,
     preset_names,
@@ -39,6 +40,9 @@ def random_faces(dim, seed=7):
     return left, right, 1.2 + 0.2 * rng.random(40), 1.2 + 0.2 * rng.random(40)
 
 
+GAS = make_chemistry("h2_o2")
+
+
 class PhysicsTests(unittest.TestCase):
     def test_conversion_round_trip_and_mixture_gamma(self):
         for dim in (1, 2, 3):
@@ -46,18 +50,14 @@ class PhysicsTests(unittest.TestCase):
             np.testing.assert_allclose(
                 primitive(conservative(p, g), g), p, rtol=1e-12
             )
-        self.assertAlmostEqual(mixture_gamma(1.0), 1.4)
-        self.assertAlmostEqual(mixture_gamma(0.0), 4.5 / 3.5)
+        self.assertAlmostEqual(mixture_gamma(1.0, GAS), 1.4016)
+        self.assertAlmostEqual(mixture_gamma(0.0, GAS), 1.1286)
         self.assertFalse(physical_state(np.array([[1.0], [2.0], [1.0]])))
 
     def test_si_temperature(self):
         p = np.array([[1.0], [0.0], [101325.0]])
-        mass = 2 / 3 * 2.016 + 32 / 3
-        self.assertAlmostEqual(
-            temperature(conservative(p, 1.4), np.ones(1))[0],
-            101325 * mass / 8314.46,
-            places=8,
-        )
+        kelvin = temperature(conservative(p, 1.4016), np.ones(1), GAS)[0]
+        self.assertAlmostEqual(kelvin, 101325 * 12.01 / 8314.462618, places=8)
 
     def test_chemistry_is_dimension_independent_and_conserves_energy(self):
         for model in ("arrhenius", "znd"):
@@ -67,12 +67,12 @@ class PhysicsTests(unittest.TestCase):
                 p[1:-1] = 100.0 / np.sqrt(dim)
                 p[-1] = 2e6
                 lam = np.full(p.shape[1:], 0.8)
-                state = conservative(p, mixture_gamma(lam))
-                new, l1, b1 = react(state, lam, None, 2e-5, model)
+                state = conservative(p, mixture_gamma(lam, GAS))
+                new, l1, b1 = react(state, lam, None, 2e-9, GAS, model)
                 np.testing.assert_array_equal(new[:-1], state[:-1])
                 np.testing.assert_allclose(
                     new[-1] - state[-1],
-                    1.41584e8 * state[0] * (lam - l1),
+                    GAS["heat_release"] * state[0] * (lam - l1),
                     rtol=1e-8,
                     atol=1e-6,
                 )
@@ -83,12 +83,12 @@ class PhysicsTests(unittest.TestCase):
     def test_chemistry_is_second_order_in_time(self):
         p = np.array([[1.0], [0.0], [1.2e6]])
         lam = np.ones(1)
-        state = conservative(p, mixture_gamma(lam))
+        state = conservative(p, mixture_gamma(lam, GAS))
 
         def integrate(n):
             u, q = state, lam
             for _ in range(n):
-                u, q, _ = react(u, q, None, 2e-6 / n)
+                u, q, _ = react(u, q, None, 3e-9 / n, GAS)
             return q[0]
 
         exact = integrate(2048)
@@ -99,7 +99,9 @@ class PhysicsTests(unittest.TestCase):
     def test_znd_induction_delays_heat_release(self):
         p = np.array([[1.0], [0.0], [1e6]])
         state = conservative(p, 1.4)
-        new, lam, beta = react(state, np.ones(1), np.ones(1), 1e-8, "znd")
+        new, lam, beta = react(
+            state, np.ones(1), np.ones(1), 1e-9, GAS, "znd"
+        )
         self.assertEqual(lam[0], 1.0)
         self.assertLess(beta[0], 1.0)
         np.testing.assert_array_equal(new, state)
@@ -107,12 +109,12 @@ class PhysicsTests(unittest.TestCase):
     def test_invalid_chemistry_inputs(self):
         state = conservative(np.array([[1.0], [0.0], [1e5]]), 1.4)
         for args in (
-            (state, np.array([1.1]), None, 1e-6),
-            (state, np.ones(2), None, 1e-6),
-            (state, np.ones(1), np.array([-0.1]), 1e-6, "znd"),
-            (state, np.ones(1), None, -1.0),
-            (state, np.ones(1), None, 1e-6, "other"),
-            (-state, np.ones(1), None, 1e-6),
+            (state, np.array([1.1]), None, 1e-6, GAS),
+            (state, np.ones(2), None, 1e-6, GAS),
+            (state, np.ones(1), np.array([-0.1]), 1e-6, GAS, "znd"),
+            (state, np.ones(1), None, -1.0, GAS),
+            (state, np.ones(1), None, 1e-6, GAS, "other"),
+            (-state, np.ones(1), None, 1e-6, GAS),
         ):
             with self.assertRaises(ValueError):
                 react(*args)

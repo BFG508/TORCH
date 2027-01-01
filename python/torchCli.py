@@ -22,6 +22,7 @@ import sys
 from cfdSolver.torchAdaptiveGeometry import DEFAULTS as AMR_DEFAULTS
 from cfdSolver.torchAnalysis import convergence_study
 from cfdSolver.torchCase import load_case, run_case, validate_case
+from cfdSolver.torchChemistry import mixture_names
 from cfdSolver.torchPhysics import FLUXES, KINETIC_MODELS, LIMITERS
 from cfdSolver.torchPresets import TEMPLATES, preset_names
 
@@ -85,6 +86,13 @@ def parser():
         "--reactive", action=argparse.BooleanOptionalAction, default=None
     )
     numerics.add_argument("--kinetic-model", choices=KINETIC_MODELS)
+    numerics.add_argument("--mixture", choices=mixture_names())
+    numerics.add_argument(
+        "--chemistry",
+        type=json.loads,
+        metavar="JSON",
+        help="mixture parameters to change, e.g. '{\"heat_release\": 1e7}'",
+    )
     numerics.add_argument("--lambda", dest="lam", type=float)
     numerics.add_argument("--beta", type=float)
     numerics.add_argument("--max-steps", type=int)
@@ -112,6 +120,16 @@ def parser():
     run.add_argument("--field", default=None)
     run.add_argument("--slice-axis", choices=("x", "y", "z"))
     run.add_argument("--slice-index", type=int)
+    run.add_argument(
+        "--probe",
+        dest="probes",
+        type=float,
+        nargs="+",
+        action="append",
+        metavar="X",
+        help="coordinates of a pressure probe; repeat for more points",
+    )
+    run.add_argument("--probes-csv", help="time histories of the probes")
     diag = p.add_argument_group("diagnostics")
     diag.add_argument(
         "--riemann",
@@ -160,6 +178,8 @@ def case_from_args(args):
         flux=args.flux,
         reactive=args.reactive,
         kinetic_model=args.kinetic_model,
+        mixture=args.mixture,
+        chemistry=args.chemistry,
         max_steps=args.max_steps,
         workers=args.workers,
         stop_after_steps=args.stop_after_steps,
@@ -198,6 +218,8 @@ def case_from_args(args):
         "field",
         "slice_axis",
         "slice_index",
+        "probes",
+        "probes_csv",
     ):
         value = getattr(args, key)
         if value is not None:
@@ -255,6 +277,25 @@ def main(argv=None):
         )
     if "exit_thrust" in report:
         print(f"exit thrust: {report['exit_thrust']['value']:.6g}")
+    if "detonation" in report:
+        ideal = report["detonation"]
+        cells = ideal["cells_per_half_reaction"]
+        print(
+            f"ideal detonation: speed={ideal['speed']:.6g}, "
+            f"pressure={ideal['pressure']:.6g}, "
+            f"half-reaction length={ideal['half_reaction_length']:.4g} "
+            f"({cells:.3g} cells)"
+        )
+        if cells < 4.99:
+            print(
+                "torchCli: warning: the mesh does not resolve the reaction "
+                "zone; use at least 5 cells per half-reaction length",
+                file=sys.stderr,
+            )
+    for speed in report.get("probes", {}).get("wave_speed", []):
+        print("wave speed between probes: " + (
+            "no arrival" if speed is None else f"{speed:.6g}"
+        ))
     for kind, path in report.get("outputs", {}).items():
         print(f"{kind}: {path}")
     return 0

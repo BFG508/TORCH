@@ -27,10 +27,11 @@ end
 throws(@() torchPresetSession('sod_standard', 20, 'flux', 'roe'), 'flux');
 
 % Chemistry conserves total energy plus chemical energy and stays bounded.
+c = struct('reactive', true, 'gamma', 1.4, ...
+    'kinetic_model', 'arrhenius', 'chemistry', torchChemistry('h2_air'));
 Q = [1, 0.5, 0];
-U = torchConservative([1, 1, 1; 0, 10, 0; 1e6, 1e6, 1e6], torchGas(Q, ...
-    struct('reactive', true, 'gamma', 1.4)));
-[V, B] = torchReaction(U, Q, 1e-5, 'arrhenius');
+U = torchConservative([1, 1, 1; 0, 10, 0; 1e6, 1e6, 1e6], torchGas(Q, c));
+[V, B] = torchReaction('advance', U, Q, c, 1e-5);
 assert(all(B >= 0 & B <= Q) && B(1) < 1 && isequal(V(:, 3), U(:, 3)));
 release = (V(end, 1) - U(end, 1)) / (1 - B(1));
 assert(abs((V(end, 2) - U(end, 2)) / (0.5 - B(2)) / release - 1) < 1e-9);

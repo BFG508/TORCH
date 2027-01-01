@@ -1,7 +1,9 @@
 //! Portable case files: build, run and report one simulation.
 
-use crate::analysis::{conservation_report, exit_thrust, riemann_errors};
+use crate::analysis::{Probes, conservation_report, exit_thrust, riemann_errors};
+use crate::chemistry::Chemistry;
 use crate::config::{Amr, Config, Face, Geometry, face_keys};
+use crate::detonation::detonation_report;
 use crate::error::{Result, invalid};
 use crate::figure;
 use crate::output;
@@ -71,6 +73,11 @@ pub struct Outputs {
     pub slice_axis: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slice_index: Option<usize>,
+    /// Logical coordinates of points whose history is recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probes: Option<Vec<Vec<f64>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probes_csv: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -128,6 +135,11 @@ pub struct Case {
     pub reactive: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kinetic_model: Option<Kinetics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mixture: Option<String>,
+    /// Mixture parameters that replace the catalog values.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chemistry: Option<Map<String, Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lambda: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -234,6 +246,12 @@ impl Case {
         c.reactive = self.reactive.unwrap_or(c.reactive);
         c.kinetic_model = self.kinetic_model.unwrap_or(c.kinetic_model);
         c.max_steps = self.max_steps.unwrap_or(c.max_steps);
+        if c.reactive {
+            let name = self.mixture.as_deref().or(source.and_then(|p| p.mixture.as_deref()));
+            c.chemistry = Some(Chemistry::new(name, &self.chemistry.clone().unwrap_or_default())?);
+        } else if self.mixture.is_some() || self.chemistry.as_ref().is_some_and(|c| !c.is_empty()) {
+            return invalid("A mixture requires reactive chemistry");
+        }
         Ok(c)
     }
 
@@ -272,6 +290,9 @@ impl Case {
         let mut fractions = Simulation::unit_fractions(&c);
         for (q, value) in fractions.iter_mut().zip([self.lambda, self.beta]) {
             q.fill(value.unwrap_or(1.0));
+        }
+        if let (Some(name), None, Some(q)) = (&self.preset, self.lambda, fractions.first_mut()) {
+            *q = preset(name)?.reactant(&c);
         }
         let mut session = Simulation::new(c, &primitive, fractions)?;
         session.set_workers(self.workers.unwrap_or(1))?;
@@ -321,9 +342,13 @@ impl Case {
     }
 
     /// Write the final files the case asks for and list them.
-    fn write_outputs(&self, session: &Simulation, report: &mut Value) -> Result<()> {
+    fn write_outputs(&self, session: &Simulation, probes: Option<&Probes>, report: &mut Value) -> Result<()> {
         let o = &self.outputs;
         let mut written = Map::new();
+        if let (Some(probes), Some(path)) = (probes, &o.probes_csv) {
+            probes.write(Path::new(path))?;
+            written.insert("probes_csv".into(), path.clone().into());
+        }
         for (kind, path) in [("csv", &o.csv), ("vtk", &o.vtk), ("xdmf", &o.xdmf)] {
             let Some(path) = path else { continue };
             let file = Path::new(path);
@@ -362,7 +387,7 @@ impl Case {
     }
 
     /// Build, run and report the case; `callback` runs after every step.
-    pub fn run(&self, callback: impl FnMut(&Simulation)) -> Result<(Simulation, Value)> {
+    pub fn run(&self, mut callback: impl FnMut(&Simulation)) -> Result<(Simulation, Value)> {
         let mut session = self.build()?;
         let o = &self.outputs;
         let formats = o.formats.clone().unwrap_or(vec!["vtk".into(), "xdmf".into()]);
@@ -373,9 +398,22 @@ impl Case {
             series: o.series.as_ref().map(|prefix| (prefix.into(), formats, o.output_every.unwrap_or(1))),
         };
         let start = Instant::now();
-        session.run(&options, callback)?;
+        let detonation = detonation_report(&session);
+        let mut probes = o.probes.as_ref().map(|points| Probes::new(&session, points)).transpose()?;
+        session.run(&options, |current| {
+            if let Some(probes) = &mut probes {
+                probes.record(current);
+            }
+            callback(current);
+        })?;
         let mut report = self.report(&session, start.elapsed().as_secs_f64())?;
-        self.write_outputs(&session, &mut report)?;
+        if let Some(detonation) = detonation {
+            report["detonation"] = serde_json::to_value(detonation)?;
+        }
+        if let Some(probes) = &probes {
+            report["probes"] = probes.report();
+        }
+        self.write_outputs(&session, probes.as_ref(), &mut report)?;
         Ok((session, report))
     }
 }

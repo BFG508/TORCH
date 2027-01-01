@@ -10,6 +10,7 @@ if nargin < 2
         out = [out, {'Refinement level', 'Cell volume'}];
     end
     if c.reactive
+        out{end+1} = 'Temperature';
         out{end+1} = 'Reactant fraction';
         if strcmp(c.kinetic_model, 'znd')
             out{end+1} = 'Induction fraction';
@@ -37,6 +38,10 @@ switch name
     case 'Cell volume'
         out = s.mesh.volumes;
         label = 'Metric cell volume';
+    case 'Temperature'
+        [~, gasConstant] = torchMixtureGamma(Q(1, :), c.chemistry);
+        out = P(end, :) ./ (P(1, :) .* gasConstant);
+        label = 'Temperature [K]';
     case 'Reactant fraction'
         out = Q(1, :);
         label = 'Unburned fraction';

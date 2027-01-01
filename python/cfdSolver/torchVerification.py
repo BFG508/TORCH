@@ -3,12 +3,16 @@
 Vortex: Spiegel, Huynh and DeBonis, NASA document 20150018403.
 Normal shock: NASA Glenn normal-shock relations (NACA Report 1135).
 Acoustics: a right-running mode of linearized ideal-gas Euler.
+Detonation: the steady Zeldovich-von Neumann-Doring wave.
 """
 
 from itertools import product
 import platform
 
 import numpy as np
+
+from .torchChemistry import mixture_gamma
+from .torchPhysics import conservative
 
 
 def conservative_average(primitive, gamma=1.4):
@@ -111,6 +115,29 @@ def normal_shock_states(mach=2.0, gamma=1.4):
     )
 
 
+DETONATION_LENGTH, DETONATION_START = 40.0, 15.0
+
+
+def detonation_wave(n, time=0.0):
+    """Cell-center primitives and reactant of the steady detonation of
+    the ideal mixture, and its speed.
+    """
+    from .torchChemistry import make_chemistry
+    from .torchDetonation import znd_profile
+
+    wave = znd_profile(make_chemistry("ideal"), 1.0, 1.0)
+    x = (np.arange(n) + 0.5) * DETONATION_LENGTH / n
+    behind = DETONATION_START + wave["speed"] * time - x
+    p = np.array([np.ones(n), np.zeros(n), np.ones(n)])
+    fraction = np.ones(n)
+    burned = behind > 0
+    for row, values in zip(
+        (*p, fraction), (*wave["primitive"], wave["reactant"])
+    ):
+        row[burned] = np.interp(behind[burned], wave["distance"], values)
+    return p, fraction, wave["speed"]
+
+
 def make_session(kind, n, dimension, flux):
     """Initialize verification using independent reference data."""
     from .torchSession import Simulation
@@ -151,6 +178,17 @@ def make_session(kind, n, dimension, flux):
         faces["x_max"] = dict(
             type="pressure_outlet", pressure=float(downstream[-1])
         )
+    elif kind == "detonation" and dimension == 1:
+        p, fraction, _ = detonation_wave(n)
+        return Simulation(
+            p,
+            [DETONATION_LENGTH],
+            t_end=3.0,
+            flux=flux,
+            reactive=True,
+            mixture="ideal",
+            lambda_init=fraction,
+        )
     else:
         raise ValueError("Unknown verification case")
     options["boundaries"] = faces
@@ -166,6 +204,10 @@ def measure_case(kind, n, dimension, flux):
         exact = vortex_average(n, session.time, dimension)
     elif kind == "acoustic":
         exact = acoustic_average(n, session.time, dimension)
+    elif kind == "detonation":
+        p, fraction, speed = detonation_wave(n, session.time)
+        gas = mixture_gamma(fraction, session.config["chemistry"])
+        exact = conservative(p, gas)
     else:
         exact = initial
     error = np.abs(session.state - exact)
@@ -189,6 +231,14 @@ def measure_case(kind, n, dimension, flux):
         record["shock_position_error"] = abs(
             float((np.argmax(np.abs(np.diff(rho))) + 1) / n) - 0.5
         )
+    if kind == "detonation":
+        pressure = session.primitive[-1]
+        k = int(np.flatnonzero(pressure > 10)[-1])
+        front = k + 0.5 + (pressure[k] - 10) / (pressure[k] - pressure[k + 1])
+        front *= DETONATION_LENGTH / n
+        measured = (front - DETONATION_START) / session.time
+        record["speed"] = float(measured)
+        record["speed_error"] = float(abs(measured / speed - 1))
     return record
 
 
@@ -239,6 +289,7 @@ STUDIES = (
     ("acoustic", (1, 2, 3), (12, 24, 48), (8, 16), 1.0),
     ("shock", (1, 2, 3), (80, 160, 320), (40, 80), 0.6),
     ("adaptive_advection", (1, 2, 3), (16, 32, 64), (12, 24), 1.7),
+    ("detonation", (1,), (200, 400, 800), (100, 200), 0.3),
 )
 ROUNDOFF = 5e-13
 
@@ -269,6 +320,8 @@ def verify_case(kind, dimension, flux, meshes, minimum_order):
         if kind == "shock":
             ok &= row["plateau_linf"] < 0.03
             ok &= row["shock_position_error"] < 2 / meshes[0]
+    if kind == "detonation":
+        ok &= group[-1]["speed_error"] < (0.01 if len(group) > 2 else 0.02)
     check = dict(
         case=kind,
         dimension=dimension,

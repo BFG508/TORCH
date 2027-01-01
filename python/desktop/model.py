@@ -7,6 +7,7 @@ import uuid
 import numpy as np
 
 from cfdSolver.torchBoundaries import face_keys, normalize_faces
+from cfdSolver.torchChemistry import mixture_names
 from cfdSolver.torchCase import build_session
 from cfdSolver.torchGeometry import coordinates
 from cfdSolver.torchPresets import (
@@ -67,6 +68,8 @@ def defaults(dimension=2, geometry="cartesian"):
         flux="hllc",
         reactive=False,
         kinetic_model="arrhenius",
+        mixture="h2_o2",
+        chemistry={},
         density=1.0,
         pressure=101325.0,
         velocities=[0.0] * dimension,
@@ -97,6 +100,7 @@ def preset_defaults(name):
         limiter=preset["limiter"],
         gamma=preset["gamma"],
         reactive=preset["reactive"],
+        mixture=preset.get("mixture", "h2_o2"),
     )
 
 
@@ -152,7 +156,12 @@ def case_from_spec(spec):
         workers=spec.get("workers", 1),
     )
     if spec["reactive"]:
-        case["lambda"] = spec["fraction"]
+        if spec["fraction"] != 1:  # a preset may hold burned gas
+            case["lambda"] = spec["fraction"]
+        if spec["mixture"] in mixture_names():
+            case["mixture"] = spec["mixture"]
+        if spec["chemistry"]:
+            case["chemistry"] = dict(spec["chemistry"])
         if spec["kinetic_model"] == "znd":
             case["beta"] = spec["beta"]
     if spec["preset"] in TEMPLATES:
@@ -217,6 +226,13 @@ def config_spec(session):
     c = session.config
     dim = c["dimension"]
     result = defaults(dim, c.get("geometry", "cartesian"))
+    gas = c.get("chemistry", {})
+    known = gas.get("mixture", "h2_o2") in mixture_names()
+    chemistry = {
+        k: v
+        for k, v in gas.items()
+        if k != "mixture" and (not known or k == "reaction_cfl" and v > 0)
+    }
     result.update(
         dimension=dim,
         counts=c["counts_xyz"],
@@ -228,6 +244,8 @@ def config_spec(session):
         limiter=c["limiter"],
         reactive=c["reactive"],
         kinetic_model=c["kinetic_model"],
+        mixture=gas.get("mixture", "h2_o2") if known else "custom",
+        chemistry=chemistry,
         flux=c["flux"],
         preset="uniform",
         workers=session.workers,

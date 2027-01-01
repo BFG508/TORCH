@@ -1,11 +1,12 @@
 //! TORCH command line.
 
-use clap::{Args, CommandFactory, Parser, Subcommand};
-use serde_json::Value;
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
+use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use torch_cfd::analysis::convergence_study;
 use torch_cfd::case::Case;
+use torch_cfd::chemistry::mixtures;
 use torch_cfd::config::Amr;
 use torch_cfd::error::{Result, invalid};
 use torch_cfd::physics::{Flux, Kinetics, Limiter};
@@ -113,6 +114,12 @@ struct Run {
     /// arrhenius or znd
     #[arg(long, help_heading = "Physics and numerics")]
     kinetic_model: Option<Kinetics>,
+    /// Catalog name of the reacting gas
+    #[arg(long, value_parser = mixture_names(), help_heading = "Physics and numerics")]
+    mixture: Option<String>,
+    /// Mixture parameters to change, e.g. '{"heat_release": 1e7}'
+    #[arg(long, value_name = "JSON", value_parser = parameters, help_heading = "Physics and numerics")]
+    chemistry: Option<Map<String, Value>>,
     #[arg(long, help_heading = "Physics and numerics")]
     lambda: Option<f64>,
     #[arg(long, help_heading = "Physics and numerics")]
@@ -172,6 +179,15 @@ struct Run {
     slice_axis: Option<String>,
     #[arg(long, help_heading = "Run control and outputs")]
     slice_index: Option<usize>,
+    /// Coordinates of a pressure probe; repeat for more points
+    #[arg(long, num_args = 1.., value_name = "X", allow_negative_numbers = true, help_heading = "Run control and outputs")]
+    probe: Option<Vec<f64>>,
+    /// The values of `probe` grouped by point
+    #[arg(skip)]
+    probes: Option<Vec<Vec<f64>>>,
+    /// Time histories of the probes
+    #[arg(long, help_heading = "Run control and outputs")]
+    probes_csv: Option<String>,
 
     /// Compare a 1D Riemann preset with its exact solution
     #[arg(long, help_heading = "Diagnostics")]
@@ -188,6 +204,14 @@ struct Run {
 
 fn preset_names() -> Vec<&'static str> {
     presets().iter().map(|p| p.id.as_str()).collect()
+}
+
+fn mixture_names() -> Vec<&'static str> {
+    mixtures().iter().map(|m| m.id.as_str()).collect()
+}
+
+fn parameters(text: &str) -> std::result::Result<Map<String, Value>, String> {
+    serde_json::from_str(text).map_err(|e| e.to_string())
 }
 
 fn face(text: &str) -> std::result::Result<(String, Value), String> {
@@ -226,6 +250,8 @@ impl Run {
         set(&mut case.flux, self.flux);
         set(&mut case.reactive, (self.reactive || self.no_reactive).then_some(self.reactive));
         set(&mut case.kinetic_model, self.kinetic_model);
+        set(&mut case.mixture, self.mixture);
+        set(&mut case.chemistry, self.chemistry);
         set(&mut case.lambda, self.lambda);
         set(&mut case.beta, self.beta);
         set(&mut case.max_steps, self.max_steps);
@@ -267,6 +293,8 @@ impl Run {
         set(&mut outputs.field, self.field);
         set(&mut outputs.slice_axis, self.slice_axis);
         set(&mut outputs.slice_index, self.slice_index);
+        set(&mut outputs.probes, self.probes);
+        set(&mut outputs.probes_csv, self.probes_csv);
         let diagnostics = &mut case.diagnostics;
         diagnostics.riemann |= self.riemann;
         set(&mut diagnostics.exit_face, self.exit_face);
@@ -304,6 +332,26 @@ fn run(mut options: Run) -> Result<()> {
     }
     if let Some(value) = report["exit_thrust"]["value"].as_f64() {
         println!("exit thrust: {}", short(value));
+    }
+    if let Some(ideal) = report.get("detonation") {
+        let value = |key: &str| ideal[key].as_f64().unwrap_or(f64::NAN);
+        let cells = value("cells_per_half_reaction");
+        println!(
+            "ideal detonation: speed={}, pressure={}, half-reaction length={} ({} cells)",
+            short(value("speed")),
+            short(value("pressure")),
+            short(value("half_reaction_length")),
+            short(cells)
+        );
+        if cells < 4.99 {
+            eprintln!(
+                "torch-rs: warning: the mesh does not resolve the reaction zone; use at least 5 cells per \
+                 half-reaction length"
+            );
+        }
+    }
+    for speed in report["probes"]["wave_speed"].as_array().into_iter().flatten() {
+        println!("wave speed between probes: {}", speed.as_f64().map_or("no arrival".into(), short));
     }
     for (kind, path) in report["outputs"].as_object().into_iter().flatten() {
         println!("{kind}: {}", path.as_str().unwrap_or_default());
@@ -351,7 +399,11 @@ fn timings(quick: bool, workers: &[usize], steps: usize, repeats: usize, out: &P
 
 fn main() -> ExitCode {
     Cli::command().debug_assert();
-    let cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+    if let Some(points) = matches.get_occurrences::<f64>("probe") {
+        cli.run.probes = Some(points.map(|point| point.copied().collect()).collect());
+    }
     let result = match cli.command {
         #[cfg(feature = "gui")]
         Some(Command::Gui { file }) => torch_cfd::gui::launch(file).map(|()| ExitCode::SUCCESS),

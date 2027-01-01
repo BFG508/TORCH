@@ -12,7 +12,7 @@ def main():
     parser.add_argument(
         "--quick",
         action="store_true",
-        help="Two smaller meshes per case, suitable for CI",
+        help="Two smaller meshes per case",
     )
     parser.add_argument(
         "--out", type=Path, default=Path("out/verification-python.json")
