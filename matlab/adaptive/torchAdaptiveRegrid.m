@@ -1,44 +1,141 @@
-function s = torchAdaptiveRegrid(s,refine,coarsen)
-% Conservative sibling restriction/prolongation and deterministic 2:1 closure.
-if nargin<3,coarsen=true;end
-M=s.mesh;c=s.config;o=c.amr;U=s.state;N=size(U,2);d=c.dimension;Q=zeros(0,N);if c.reactive,Q=s.lam;end
-[L,R,gl,gr]=torchAdaptiveFaces(M,U,Q,c,false);jumps=max(abs(L([1,end],:)-R([1,end],:))./max(abs(L([1,end],:))+abs(R([1,end],:)),1e-14),[],1)';indicator=zeros(N,1);
-for side=1:2,ids=M.left;if side==2,ids=M.right;end;mask=ids>0;indicator=max(indicator,accumarray(ids(mask),jumps(mask),[N,1],@max,0));end
-if nargin<2,refine=indicator>o.refine_threshold;end
-assert(numel(refine)==N,'Refinement mask must match leaves');tag=(logical(refine(:))|M.levels<o.min_level)&M.levels<o.max_level;
-i=M.left(M.interior);j=M.right(M.interior);
-for iteration=1:o.max_level+1
-    old=tag;a=M.levels(i)+tag(i);b=M.levels(j)+tag(j);tag(j(a>b+1))=true;tag(i(b>a+1))=true;if isequal(old,tag),break;end
+function s = torchAdaptiveRegrid(s, refine, coarsen)
+%TORCHADAPTIVEREGRID Conservative refinement and sibling coarsening.
+%   s = torchAdaptiveRegrid(s) adapts by the density/pressure jump indicator.
+%   s = torchAdaptiveRegrid(s, refine, coarsen) refines an explicit leaf mask
+%   and optionally disables coarsening. Meshes stay 2:1 balanced, and the
+%   cell capacity defers a refinement as a whole, never partially.
+if nargin < 3
+    coarsen = true;
 end
-parents=zeros(0,d+1);groups={};eligible=find(M.levels>o.min_level&~tag&indicator<o.coarsen_threshold);
-if coarsen&&~isempty(eligible)
-    candidates=[M.levels(eligible)-1,floor(M.keys(eligible,2:end)/2)];[uniqueparents,~,membership]=unique(candidates,'rows');
-    for g=1:size(uniqueparents,1)
-        ids=eligible(membership==g);if numel(ids)~=2^d,continue;end
-        inside=false(N,1);inside(ids)=true;neighbor=[j(inside(i)&~inside(j));i(inside(j)&~inside(i))];
-        if any(M.levels(neighbor)+tag(neighbor)>uniqueparents(g,1)+1),continue;end
-        parents(end+1,:)=uniqueparents(g,:);groups{end+1}=ids; %#ok<AGROW>
+M = s.mesh;
+c = s.config;
+o = c.amr;
+d = c.dimension;
+[U, Q] = torchFlatState(s);
+N = size(U, 2);
+[L, R, gl, gr] = torchAdaptiveFaces(M, U, Q, c, false);
+a = L([1, end], :);
+b = R([1, end], :);
+jumps = max(abs(a - b) ./ max(abs(a) + abs(b), 1e-14), [], 1)';
+cells = [M.left(M.left > 0); M.right(M.right > 0)];
+indicator = accumarray(cells, [jumps(M.left > 0); jumps(M.right > 0)], ...
+    [N, 1], @max);
+if nargin < 2 || isempty(refine)
+    refine = indicator > o.refine_threshold;
+end
+assert(numel(refine) == N, 'Refinement mask must match leaves');
+tag = (logical(refine(:)) | M.levels < o.min_level) & M.levels < o.max_level;
+i = M.left(M.interior);
+j = M.right(M.interior);
+for iteration = 1:o.max_level+1
+    level = M.levels + tag;
+    low = [j(level(i) > level(j) + 1); i(level(j) > level(i) + 1)];
+    if isempty(low)
+        break;
     end
+    tag(low) = true;
 end
-count=N+sum(tag)*(2^d-1)-numel(groups)*(2^d-1);budget=count>o.max_cells;if budget,tag(:)=false;end
-if ~any(tag)&&isempty(groups),s.regrids=s.regrids+1;s.budget_limited=budget;return;end
-count=N+sum(tag)*(2^d-1)-numel(groups)*(2^d-1);keys=zeros(count,d+1);states=zeros(size(U,1),count);fractions=zeros(size(Q,1),count);removed=false(N,1);next=0;
-for g=1:numel(groups)
-    ids=groups{g};removed(ids)=true;weights=M.volumes(ids);next=next+1;keys(next,:)=parents(g,:);states(:,next)=sum(U(:,ids).*weights,2)/sum(weights);
-    if ~isempty(Q),fractions(:,next)=max(0,min(1,sum(U(1,ids).*Q(:,ids).*weights,2)/sum(U(1,ids).*weights)));end
+eligible = coarsen & M.levels > o.min_level & ~tag ...
+    & indicator < o.coarsen_threshold;
+[group, parents] = coarseningGroups(M, eligible, tag, i, j);
+growth = 2^d - 1;
+count = N + (sum(tag) - size(parents, 1)) * growth;
+s.budget_limited = count > o.max_cells;
+if s.budget_limited
+    tag(:) = false;
 end
-gradient=[];if any(tag)&&o.order==2,gradient=torchAdaptiveGradient(M,U,torchAdaptiveConservative(L,gl),torchAdaptiveConservative(R,gr));end
-for cell=1:N
-    if removed(cell),continue;end
-    if ~tag(cell),next=next+1;keys(next,:)=M.keys(cell,:);states(:,next)=U(:,cell);fractions(:,next)=Q(:,cell);continue;end
-    children=torchAdaptiveChildren(M.keys(cell,:));nc=size(children,1);lo=c.origins_xyz+children(:,2:end).*c.lengths_xyz./c.counts_xyz/2^children(1,1);hi=lo+c.lengths_xyz./c.counts_xyz/2^children(1,1);weights=torchAdaptiveVolume(c,lo,hi);
-    values=repmat(U(:,cell),1,nc);
-    if ~isempty(gradient)
-        change=(.5*(lo+hi)-M.centers(cell,:))*reshape(gradient(cell,:,:),d,size(U,1));change=change-sum(change.*weights,1)/sum(weights);trial=values+change';if torchAdaptivePhysical(trial),values=trial;end
+s.regrids = s.regrids + 1;
+if ~any(tag) && isempty(parents)
+    return;
+end
+
+kept = ~tag & group == 0;
+keys = M.keys(kept, :);
+state = U(:, kept);
+species = Q(:, kept);
+if ~isempty(parents)
+    ids = find(group > 0);
+    n = numel(ids);
+    total = sparse(1:n, group(ids), 1, n, size(parents, 1));
+    weights = M.volumes(ids);
+    keys = [keys; parents];
+    state = [state, ((U(:, ids) .* weights) * total) ./ (weights * total)];
+    mass = U(1, ids) .* weights;
+    mean = ((Q(:, ids) .* mass) * total) ./ (mass * total);
+    species = [species, max(0, min(1, mean))];
+end
+if any(tag)
+    gradient = {};
+    if o.order == 2
+        gradient = torchAdaptiveGradient(M, U, torchConservative(L, gl), ...
+            torchConservative(R, gr));
     end
-    ids=next+(1:nc);keys(ids,:)=children;states(:,ids)=values;fractions(:,ids)=repmat(Q(:,cell),1,nc);next=next+nc;
+    ids = find(tag);
+    [children, values] = prolong(M, U, gradient, ids, c);
+    keys = [keys; children];
+    state = [state, values];
+    species = [species, Q(:, repelem(ids, growth + 1, 1))];
 end
-[keys,order]=sortrows(keys,[1,d+1:-1:2]);candidate=torchAdaptiveMesh(c,keys);
-s.mesh=candidate;s.state=states(:,order);s.lam=[];if c.reactive,s.lam=fractions(:,order);end
-s.regrids=s.regrids+1;s.mesh_revision=s.mesh_revision+1;s.budget_limited=budget;
+[keys, order] = sortrows(keys, [1, d+1:-1:2]);
+s.mesh = torchAdaptiveMesh(c, keys);
+s = torchRestoreState(s, state(:, order), species(:, order));
+s.mesh_revision = s.mesh_revision + 1;
+end
+
+function [group, parents] = coarseningGroups(M, eligible, tag, i, j)
+% Complete sibling sets whose removal keeps the 2:1 balance.
+group = zeros(numel(tag), 1);
+ids = find(eligible);
+if isempty(ids)
+    parents = zeros(0, size(M.keys, 2));
+    return;
+end
+[parents, ~, member] = unique( ...
+    [M.levels(ids) - 1, floor(M.keys(ids, 2:end) / 2)], 'rows');
+group(ids) = member;
+accepted = accumarray(member, 1) == 2^(size(M.keys, 2) - 1);
+for pair = {i, j; j, i}'
+    [a, b] = pair{:};
+    blocked = group(a) > 0 & group(a) ~= group(b) ...
+        & M.levels(b) + tag(b) > M.levels(a);
+    accepted(group(a(blocked))) = false;
+end
+number = [0; cumsum(accepted) .* accepted];
+group = number(group + 1);
+parents = parents(accepted, :);
+end
+
+function [keys, values] = prolong(M, U, gradient, ids, c)
+% Conservative linear child states of the refined leaves.
+d = c.dimension;
+n = numel(ids);
+siblings = 2^d;
+bits = zeros(siblings, d);
+for k = 1:d
+    bits(:, k) = bitget(0:siblings-1, k);
+end
+parent = repelem((1:n)', siblings, 1);
+source = ids(parent);
+keys = [M.levels(source) + 1, 2*M.keys(source, 2:end) + repmat(bits, n, 1)];
+values = U(:, source);
+if isempty(gradient)
+    return;
+end
+lo = c.origins_xyz + keys(:, 2:end) .* (c.lengths_xyz ./ c.counts_xyz ...
+    ./ 2.^keys(:, 1));
+hi = lo + 0.5 * M.widths(source, :);
+offset = 0.5 * (lo + hi) - M.centers(source, :);
+change = zeros(size(values));
+for a = 1:d
+    change = change + offset(:, a)' .* gradient{a}(:, source);
+end
+% Correct the volume-weighted mean on curved cells.
+weights = torchAdaptiveVolume(c, lo, hi)';
+total = sparse(1:n*siblings, parent, 1, n*siblings, n);
+mean = ((change .* weights) * total) ./ (weights * total);
+trial = values + change - mean(:, parent);
+internal = trial(end, :) - 0.5 * sum(trial(2:end-1, :).^2, 1) ./ trial(1, :);
+bad = ~(trial(1, :) > 1e-12 & internal > 1e-12) * total > 0;
+trial(:, bad(parent)) = values(:, bad(parent));
+values = trial;
 end

@@ -1,32 +1,16 @@
-"""TORCH Analysis & Validation Module (Python)
-Unifies exact Riemann solver validation (Toro), error norms, AMR
-indicators,
-spatial convergence study, Navier-Stokes viscous fluxes, and CSV
-plotting.
+"""Exact references, error norms, conservation and exit diagnostics.
 
-Author: BFG508
+Every function works on sessions from any language's checkpoints and
+has a MATLAB counterpart with the same name in camel case
+(``torchExactRiemann``, ``torchErrorNorms``, ...).
 """
 
-import os
-import csv
-from typing import Union, Tuple, List, Dict, Any
 import numpy as np
-import matplotlib
 
-from .torchSolver import (
-    uconsv_to_uprim,
-    sound_speed_calc,
-    run_simulation,
-    PRESETS,
-    get_preset,
-)
-
-# ======================================================================
-# EXACT RIEMANN SOLVER (TORO SOD SHOCK TUBE)
-# ======================================================================
+from .torchPhysics import primitive
 
 
-def exact_riemann_sod(
+def exact_riemann(
     x_grid: np.ndarray,
     t: float = 0.2,
     x0: float = 0.5,
@@ -40,8 +24,10 @@ def exact_riemann_sod(
     max_iter: int = 100,
     tol: float = 1e-8,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Solve a positive-pressure ideal-gas Riemann problem; vacuum is
-    unsupported.
+    """Exact ideal-gas Riemann solution (Toro, chapter 4) at time ``t``.
+
+    Returns density, velocity and pressure at ``x_grid`` for a
+    discontinuity initially at ``x0``. Vacuum is unsupported.
     """
     x_grid = np.asarray(x_grid, dtype=float)
     if x_grid.ndim != 1 or not np.isfinite(x_grid).all():
@@ -218,393 +204,175 @@ def exact_riemann_sod(
     return rho_out, u_out, p_out
 
 
-# Backward compatibility alias
-exact_riemann_solver = exact_riemann_sod
-
-
-# ======================================================================
-# ERROR NORMS & AMR INDICATORS
-# ======================================================================
-
-
-def compute_error_norms(
-    u_num: np.ndarray, u_exact: np.ndarray
-) -> tuple[float, float, float]:
-    """Calculates L1, L2, and L_inf discrete error norms."""
-    diff = np.abs(u_num - u_exact)
-    l1 = float(np.mean(diff))
-    l2 = float(np.sqrt(np.mean(diff**2)))
-    linf = float(np.max(diff))
-    return l1, l2, linf
-
-
-def compute_gradient_indicator(q: np.ndarray) -> np.ndarray:
-    """Computes second-derivative gradient indicator for shock/wave
-    detection.
-    """
-    n = len(q)
-    indicator = np.zeros(n)
-    if n < 3:
-        return indicator
-
-    q_padded = np.pad(q, (1, 1), mode="edge")
-    num = np.abs(q_padded[2:] - 2.0 * q_padded[1:-1] + q_padded[:-2])
-    denom = (
-        np.abs(q_padded[2:] - q_padded[1:-1])
-        + np.abs(q_padded[1:-1] - q_padded[:-2])
-        + 1e-12
+def error_norms(numerical, exact):
+    """Discrete L1, L2 and L-infinity norms of the difference."""
+    diff = np.abs(np.asarray(numerical) - np.asarray(exact))
+    return (
+        float(np.mean(diff)),
+        float(np.sqrt(np.mean(diff**2))),
+        float(np.max(diff)),
     )
-    return num / denom
 
 
-def get_amr_refinement_mask(
-    u_prim: np.ndarray, threshold: float = 0.2
-) -> np.ndarray:
-    """Return a boolean mask marking cells for mesh refinement."""
-    rho_ind = compute_gradient_indicator(u_prim[0, :])
-    p_ind = compute_gradient_indicator(u_prim[2, :])
-    return (rho_ind > threshold) | (p_ind > threshold)
-
-
-# ======================================================================
-# GRID REFINEMENT CONVERGENCE STUDY
-# ======================================================================
-
-
-def run_convergence_study(
-    grid_sizes: List[int],
-    t_end: float = 0.2,
-    cfl: float = 0.5,
-    limiter: str = "VanLeer",
-    out_dir: str = "out",
-) -> Dict[str, Any]:
-    """Executes spatial grid refinement study and computes error
-    convergence order.
+def riemann_states(name):
+    """Left/right primitive states, interface and gamma of a 1D Riemann
+    preset.
     """
-    results = []
+    from .torchPresets import get_preset
 
-    print("=== Spatial Mesh Refinement Convergence Study ===")
-    print(f"Time: {t_end}s, CFL: {cfl}, Limiter: {limiter}")
-    print(
-        (
-            f"{'N Cells':>8} | {'L1 Error':>12} | {'L2 Error':>12} | "
-            f"{'L_inf Error':>12} | {'Order L1':>10}"
-        )
+    preset = get_preset(name)
+    if preset["dimension"] != 1 or not preset.get("riemann"):
+        raise ValueError(f"{name!r} is not a 1D Riemann preset")
+    (region,) = preset["regions"]
+    right = preset["background"]
+    left = dict(right, **region["state"])
+    return dict(
+        rho_l=left["density"],
+        u_l=left["velocity"][0],
+        p_l=left["pressure"],
+        rho_r=right["density"],
+        u_r=right["velocity"][0],
+        p_r=right["pressure"],
+        x0=region["below"],
+        gamma=preset["gamma"],
     )
-    print("-" * 65)
 
-    prev_l1 = None
-    prev_n = None
 
-    for n in grid_sizes:
-        u_evo, _ = run_simulation(
-            l=1.0,
-            n=n,
-            rho_l=1.0,
-            u_l=0.0,
-            p_l=1.0,
-            rho_r=0.125,
-            u_r=0.0,
-            p_r=0.1,
-            gamma=1.4,
-            c_cfl=cfl,
-            t_corte=t_end,
-            limiter=limiter,
-            wave_speed_calc_option="Pressure Based",
-            reflective_or_open="Open",
+def riemann_reference(session, name, points=None):
+    """Exact solution for a 1D Riemann-preset session.
+
+    Returns ``(x, rho, u, p)`` at the cell centers, or at ``points``.
+    The session must be inert, uniform and not yet past the time when
+    waves reach the domain boundaries.
+    """
+    c = session.config
+    if c["dimension"] != 1 or c["reactive"] or hasattr(session, "mesh"):
+        raise ValueError("Exact Riemann references need inert 1D sessions")
+    states = riemann_states(name)
+    origin, length = c["origins_xyz"][0], c["lengths_xyz"][0]
+    if points is None:
+        n = c["counts_xyz"][0]
+        points = origin + (np.arange(n) + 0.5) * length / n
+    states["x0"] = origin + states["x0"] * length
+    states["gamma"] = c["gamma"]
+    rho, u, p = exact_riemann(np.asarray(points), session.time, **states)
+    return np.asarray(points), rho, u, p
+
+
+def riemann_errors(session, name):
+    """Density, velocity and pressure error norms against the exact
+    Riemann solution.
+    """
+    _, rho, u, p = riemann_reference(session, name)
+    numerical = session.primitive
+    return {
+        field: dict(zip(("l1", "l2", "linf"), error_norms(value, exact)))
+        for field, value, exact in (
+            ("density", numerical[0], rho),
+            ("velocity", numerical[1], u),
+            ("pressure", numerical[2], p),
         )
+    }
 
-        u_final = u_evo[:, :, -1]
-        u_prim = uconsv_to_uprim(u_final, 1.4)
-        rho_num = u_prim[0, :]
 
-        dx = 1.0 / n
-        x_grid = np.linspace(0.5 * dx, 1.0 - 0.5 * dx, n)
-        rho_ex, _, _ = exact_riemann_sod(x_grid, t=t_end)
+def convergence_study(
+    name="sod_standard", cells=(50, 100, 200, 400), **options
+):
+    """Density L1 errors and observed orders on a 1D Riemann preset."""
+    from .torchSession import Simulation
 
-        l1, l2, linf = compute_error_norms(rho_num, rho_ex)
-
-        order_l1 = 0.0
-        if prev_l1 is not None and prev_n is not None:
-            order_l1 = float(np.log(prev_l1 / l1) / np.log(n / prev_n))
-
-        prev_l1 = l1
-        prev_n = n
-
-        print(
-            (
-                f"{n:>8d} | {l1:>12.5e} | {l2:>12.5e} | {linf:>12.5e} | "
-                f"{order_l1:>10.2f}"
+    rows = []
+    previous = None
+    for n in cells:
+        session = Simulation.preset(name, [n], **options)
+        session.run()
+        session.close()
+        l1, l2, linf = error_norms(
+            session.primitive[0], riemann_reference(session, name)[1]
+        )
+        order = (
+            None
+            if previous is None
+            else float(np.log(previous[1] / l1) / np.log(n / previous[0]))
+        )
+        rows.append(
+            dict(
+                cells=int(n),
+                steps=session.steps,
+                l1=l1,
+                l2=l2,
+                linf=linf,
+                observed_order_l1=order,
             )
         )
-
-        results.append(
-            {
-                "n_cells": n,
-                "dx": dx,
-                "l1_error": l1,
-                "l2_error": l2,
-                "linf_error": linf,
-                "observed_order_l1": round(order_l1, 3),
-            }
-        )
-
-    return {"study_results": results}
+        previous = (n, l1)
+    return dict(preset=name, options=_plain(options), results=rows)
 
 
-# ======================================================================
-# NAVIER-STOKES VISCOUS & HEAT FLUXES
-# ======================================================================
+def _plain(options):
+    return {
+        k: v
+        for k, v in options.items()
+        if isinstance(v, (str, int, float, bool))
+    }
 
 
-def compute_viscous_heat_fluxes(
-    u_prim: np.ndarray,
-    dx: float,
-    mu: float = 1e-4,
-    k_heat: float = 1e-4,
-    gamma: float = 1.4,
-    r_gas: float = 287.05,
-) -> np.ndarray:
+def conservation_report(session):
+    """Integrated totals and balance residuals of a session.
+
+    The residual is ``current - initial + outward_flux - sources`` per
+    conservative component; it vanishes up to roundoff.
     """
-    Computes 1D Navier-Stokes viscous dissipation and Fourier heat flux.
-    """
-    n = u_prim.shape[1]
-    flux_visc = np.zeros((3, n - 1))
-
-    u_vel = u_prim[1, :]
-    p = u_prim[2, :]
-    rho = np.maximum(u_prim[0, :], 1e-12)
-    t_gas = p / (rho * r_gas)
-
-    du_dx = (u_vel[1:] - u_vel[:-1]) / dx
-    dt_dx = (t_gas[1:] - t_gas[:-1]) / dx
-    u_inter = 0.5 * (u_vel[1:] + u_vel[:-1])
-
-    tau_xx = (4.0 / 3.0) * mu * du_dx
-    q_x = -k_heat * dt_dx
-
-    flux_visc[1, :] = -tau_xx
-    flux_visc[2, :] = -u_inter * tau_xx + q_x
-    return flux_visc
-
-
-# ======================================================================
-# CSV PLOTTING UTILITY
-# ======================================================================
-
-
-def plot_csv(
-    csv_path: str,
-    save_prefix: str = "out/sod_plot",
-    overlay_exact: bool = False,
-    t_exact: float = 0.2,
-    exact_kwargs=None,
-    slice_axis: str = "z",
-    slice_index=None,
-) -> tuple[str, str]:
-    """Export 1D/2D profiles at 600 DPI or 3D plane slices at 200 DPI
-    (PNG/SVG).
-    Overlays Toro's exact Riemann solution if applicable.
-    """
-    if not os.path.exists(csv_path):
-        raise FileNotFoundError(f"CSV file not found: {csv_path}")
-
-    with open(csv_path, newline="", encoding="utf-8") as source:
-        is_3d = "z" in (csv.DictReader(source).fieldnames or [])
-    if is_3d:
-        from .torchPlot3D import plot_volume_csv
-
-        return plot_volume_csv(csv_path, save_prefix, slice_axis, slice_index)
-
-    # Use non-interactive backend
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    base_path = os.fspath(save_prefix)
-
-    x_vals, y_vals, p_vals, rho_vals, u_vals, v_vals, lambda_vals = (
-        [],
-        [],
-        [],
-        [],
-        [],
-        [],
-        [],
+    initial = np.asarray(session.initial_integral, dtype=float)
+    current = np.asarray(session.integral, dtype=float)
+    residual = np.asarray(session.balance_residual, dtype=float)
+    scale = np.maximum(np.abs(initial), 1e-300)
+    names = (
+        ["mass"]
+        + [f"momentum_{a}" for a in "xyz"[: session.config["dimension"]]]
+        + ["energy"]
     )
-    has_lambda = False
-    is_2d = False
+    return dict(
+        time=float(session.time),
+        steps=int(session.steps),
+        components=names,
+        initial=initial.tolist(),
+        current=current.tolist(),
+        outward_flux=np.asarray(session.boundary_integral).tolist(),
+        sources=np.asarray(session.source_integral).tolist(),
+        residual=residual.tolist(),
+        mass_change_relative=float((current[0] - initial[0]) / scale[0]),
+        mass_residual_relative=float(residual[0] / scale[0]),
+    )
 
-    with open(csv_path, "r", newline="") as f:
-        reader = csv.DictReader(f)
-        fnames = reader.fieldnames or []
-        is_2d = "y" in fnames
-        has_lambda = "lambda" in fnames
-        for row in reader:
-            x_vals.append(float(row["x"]))
-            p_vals.append(float(row["p"]))
-            rho_vals.append(float(row["rho"]))
-            u_vals.append(float(row["u"]))
-            if is_2d:
-                y_vals.append(float(row["y"]))
-                v_vals.append(float(row["v"]) if "v" in row else 0.0)
-            if has_lambda:
-                lambda_vals.append(float(row["lambda"]))
 
-    if not x_vals:
-        raise ValueError("CSV contains no simulation data")
-    if not np.isfinite(
-        x_vals + y_vals + p_vals + rho_vals + u_vals + v_vals + lambda_vals
-    ).all():
-        raise ValueError("CSV data must be finite")
+def exit_thrust(session, face="y_max", ambient_pressure=101325.0):
+    """Momentum thrust through one face of a uniform session.
 
-    out_dir = os.path.dirname(base_path)
-    if out_dir and not os.path.exists(out_dir):
-        os.makedirs(out_dir, exist_ok=True)
-    png_path = f"{base_path}.png"
-    svg_path = f"{base_path}.svg"
+    Integrates ``(rho*u_n**2 + p - p_ambient) * area`` over the boundary
+    cell layer adjacent to ``face``, with ``u_n`` the outward normal
+    velocity and exact metric face areas. In 2D the result is per unit
+    depth [N/m]; in 3D it is a force [N]; in 1D it is per unit area.
+    """
+    from .torchBoundaries import face_keys
 
-    if is_2d:
-        # 2D Contour Plotting
-        x_unique = np.unique(x_vals)
-        y_unique = np.unique(y_vals)
-        nx = len(x_unique)
-        ny = len(y_unique)
-
-        # Recover coordinates explicitly: CSV rows need not be in mesh
-        # order.
-        pairs = np.column_stack((x_vals, y_vals))
-        if len(x_vals) != nx * ny or len(np.unique(pairs, axis=0)) != nx * ny:
-            raise ValueError(
-                (
-                    "2D CSV must contain each cell of a complete rectangular "
-                    "grid exactly once"
-                )
-            )
-        order = np.lexsort((x_vals, y_vals))
-        rho_vals = np.asarray(rho_vals)[order]
-        p_vals = np.asarray(p_vals)[order]
-        u_vals = np.asarray(u_vals)[order]
-        v_vals = np.asarray(v_vals)[order]
-        if has_lambda:
-            lambda_vals = np.asarray(lambda_vals)[order]
-        rho_grid = np.array(rho_vals).reshape((ny, nx))
-        p_grid = np.array(p_vals).reshape((ny, nx))
-        u_grid = np.array(u_vals).reshape((ny, nx))
-        v_grid = np.array(v_vals).reshape((ny, nx))
-        vel_mag = np.sqrt(u_grid**2 + v_grid**2)
-
-        fig, axs = plt.subplots(2, 2, figsize=(10, 8))
-        X_grid, Y_grid = np.meshgrid(x_unique, y_unique)
-
-        c0 = axs[0, 0].pcolormesh(
-            X_grid, Y_grid, rho_grid, cmap="viridis", shading="auto"
-        )
-        axs[0, 0].set_title("Density [kg/m³]")
-        axs[0, 0].set_xlabel("x [m]")
-        axs[0, 0].set_ylabel("y [m]")
-        fig.colorbar(c0, ax=axs[0, 0])
-
-        c1 = axs[0, 1].pcolormesh(
-            X_grid, Y_grid, p_grid, cmap="plasma", shading="auto"
-        )
-        axs[0, 1].set_title("Pressure [Pa]")
-        axs[0, 1].set_xlabel("x [m]")
-        fig.colorbar(c1, ax=axs[0, 1])
-
-        c2 = axs[1, 0].pcolormesh(
-            X_grid, Y_grid, vel_mag, cmap="inferno", shading="auto"
-        )
-        axs[1, 0].set_title("Velocity Magnitude [m/s]")
-        axs[1, 0].set_xlabel("x [m]")
-        axs[1, 0].set_ylabel("y [m]")
-        fig.colorbar(c2, ax=axs[1, 0])
-
-        if has_lambda:
-            lam_grid = np.array(lambda_vals).reshape((ny, nx))
-            c3 = axs[1, 1].pcolormesh(
-                X_grid, Y_grid, lam_grid, cmap="magma", shading="auto"
-            )
-            axs[1, 1].set_title("Reactant Fraction Lambda [-]")
-        else:
-            c3 = axs[1, 1].pcolormesh(
-                X_grid, Y_grid, u_grid, cmap="coolwarm", shading="auto"
-            )
-            axs[1, 1].set_title("u-Velocity [m/s]")
-        axs[1, 1].set_xlabel("x [m]")
-        fig.colorbar(c3, ax=axs[1, 1])
-
-        fig.suptitle(
-            f"2D CFD Simulation Results ({os.path.basename(csv_path)})",
-            fontsize=14,
-        )
-        plt.tight_layout()
-        plt.savefig(png_path, dpi=600, format="png")
-        plt.savefig(svg_path, dpi=600, format="svg")
-        plt.close(fig)
-
-    else:
-        # 1D Line Plotting
-        num_panels = 4 if has_lambda else 3
-        fig, axs = plt.subplots(
-            num_panels, 1, figsize=(8, 2.5 * num_panels), sharex=True
-        )
-
-        x_min, x_max = min(x_vals), max(x_vals)
-
-        show_exact = overlay_exact and (not has_lambda)
-        if show_exact:
-            x_dense = np.linspace(x_min, x_max, 1000)
-            rho_ex, u_ex, p_ex = exact_riemann_sod(
-                x_dense, t=t_exact, **(exact_kwargs or {})
-            )
-
-            axs[0].plot(
-                x_dense, p_ex, "k--", linewidth=1.5, label="Exact (Toro)"
-            )
-            axs[1].plot(
-                x_dense, rho_ex, "k--", linewidth=1.5, label="Exact (Toro)"
-            )
-            axs[2].plot(
-                x_dense, u_ex, "k--", linewidth=1.5, label="Exact (Toro)"
-            )
-
-        axs[0].plot(x_vals, p_vals, "r-o", markersize=3, label="Numerical CFD")
-        axs[0].set_ylabel("Pressure [Pa]")
-        axs[0].set_title(
-            f"1D CFD Simulation Results ({os.path.basename(csv_path)})"
-        )
-        axs[0].grid(True)
-        axs[0].set_xlim(x_min, x_max)
-
-        axs[1].plot(
-            x_vals, rho_vals, "b-o", markersize=3, label="Numerical CFD"
-        )
-        axs[1].set_ylabel("Density [kg/m³]")
-        axs[1].grid(True)
-
-        axs[2].plot(x_vals, u_vals, "g-o", markersize=3, label="Numerical CFD")
-        axs[2].set_ylabel("Velocity [m/s]")
-        if not has_lambda:
-            axs[2].set_xlabel("Position x [m]")
-        axs[2].grid(True)
-
-        if has_lambda:
-            axs[3].plot(
-                x_vals, lambda_vals, "m-o", markersize=3, label="Numerical CFD"
-            )
-            axs[3].set_ylabel("Lambda [-]")
-            axs[3].set_xlabel("Position x [m]")
-            axs[3].grid(True)
-
-        if show_exact:
-            for ax in axs:
-                ax.legend()
-        plt.tight_layout()
-        plt.savefig(png_path, dpi=600, format="png")
-        plt.savefig(svg_path, dpi=600, format="svg")
-        plt.close(fig)
-
-    print(f"✔ High-res PNG figure (600 DPI) saved to: {png_path}")
-    print(f"✔ Vector SVG figure (600 DPI) saved to: {svg_path}")
-
-    return png_path, svg_path
+    if hasattr(session, "mesh"):
+        raise ValueError("Exit thrust needs a uniform session")
+    if not np.isfinite(ambient_pressure) or ambient_pressure < 0:
+        raise ValueError("Ambient pressure must be finite and nonnegative")
+    c = session.config
+    dim = c["dimension"]
+    keys = face_keys(dim)
+    if face not in keys:
+        raise ValueError(f"Face must be one of {keys}")
+    position = keys.index(face)
+    direction, high = position // 2, position % 2 == 1
+    axis = dim - 1 - direction
+    index = -1 if high else 0
+    p = primitive(session.state, session.gamma)
+    layer = np.take(p, index, axis=axis + 1)
+    normal = layer[direction + 1] * (1 if high else -1)
+    area = np.take(session.metrics.areas[direction], index, axis=axis)
+    return float(
+        np.sum((layer[0] * normal**2 + layer[-1] - ambient_pressure) * area)
+    )

@@ -1,9 +1,7 @@
-"""Serializable, per-face Euler boundary data shared by Cartesian/metric
-sessions.
-"""
+"""Serializable per-face boundary conditions for every geometry."""
 
 import numpy as np
-from .torchSolver import gamma_calc
+from .torchPhysics import mixture_gamma as gamma_calc
 
 TYPES = (
     "outflow",
@@ -15,38 +13,85 @@ TYPES = (
 )
 
 
+def face_keys(dimension):
+    """Logical face names in storage order."""
+    return [a + side for a in "xyz"[:dimension] for side in ("_min", "_max")]
+
+
+def azimuthal_axis(c):
+    """Index of the periodic-capable angular coordinate, or ``None``."""
+    dim, g = c["dimension"], c.get("geometry", "cartesian")
+    if g == "spherical" and dim == 3:
+        return 2
+    if g == "annular" and dim >= 2 or g == "cylindrical" and dim == 3:
+        return 1
+    return None
+
+
+def default_faces(c):
+    """Geometry defaults: outflow, walls at the radial origin and poles,
+    and periodic azimuth on a complete 2*pi domain.
+    """
+    dim = c["dimension"]
+    g = c.get("geometry", "cartesian")
+    origin = list(c.get("origins_xyz", [0.0] * dim))
+    lengths = c["lengths_xyz"]
+    result = [dict(type="outflow") for _ in range(2 * dim)]
+    if g == "cartesian":
+        return result
+    if origin[0] == 0:
+        result[0] = dict(type="wall")
+    if g == "spherical" and dim >= 2:
+        if origin[1] == 0:
+            result[2] = dict(type="wall")
+        if np.isclose(origin[1] + lengths[1], np.pi, rtol=0, atol=1e-14):
+            result[3] = dict(type="wall")
+    azimuth = azimuthal_axis(c)
+    if azimuth is not None and np.isclose(
+        lengths[azimuth], 2 * np.pi, rtol=0, atol=1e-14
+    ):
+        result[2 * azimuth: 2 * azimuth + 2] = [
+            dict(type="periodic"),
+            dict(type="periodic"),
+        ]
+    return result
+
+
 def normalize_faces(c, specification=None, _base=False):
+    """Validate per-face conditions and fill omitted faces.
+
+    ``specification`` may be ``None`` (geometry defaults), a list with
+    one type name per axis (applied to both faces of that axis), a dict
+    keyed by ``x_min``, ``x_max``, ... overriding the defaults, or a
+    complete list of ``2*dimension`` face dicts.
+    """
     dim = c["dimension"]
     if specification is None:
-        result = []
-        for d, name in enumerate(c["boundaries_xyz"]):
-            kind = {
-                "Open": "outflow",
-                "Reflective": "wall",
-                "Periodic": "periodic",
-                "Inflow": "inflow",
-            }[name]
-            low = dict(type=kind)
-            if kind == "inflow":
-                low["primitive"] = list(c["inlet_primitive"])
-            result.extend(
-                [low, dict(type="outflow") if kind == "inflow" else low.copy()]
-            )
+        result = default_faces(c)
     elif isinstance(specification, dict):
-        expected = [a + side for a in "xyz"[:dim] for side in ("_min", "_max")]
+        expected = face_keys(dim)
         if set(specification) - set(expected):
             raise ValueError(
                 "Face keys must use logical x_min,x_max,y_min,..."
             )
-        result = normalize_faces(c, _base=True)
+        result = default_faces(c)
         for i, name in enumerate(expected):
             if name in specification:
                 value = specification[name]
                 result[i] = (
                     dict(type=value) if isinstance(value, str) else dict(value)
                 )
+    elif len(specification) == dim and all(
+        isinstance(v, str) for v in specification
+    ):
+        result = []
+        for name in specification:
+            result.extend([dict(type=name), dict(type=name)])
     else:
-        result = [dict(v) for v in specification]
+        result = [
+            dict(type=v) if isinstance(v, str) else dict(v)
+            for v in specification
+        ]
     if _base:
         return result
     if len(result) != 2 * dim:
@@ -146,20 +191,7 @@ def normalize_faces(c, specification=None, _base=False):
                     )
             if any(f["type"] == "periodic" for f in result[2:4]):
                 raise ValueError("Polar theta cannot be periodic")
-        azimuth = (
-            2
-            if g == "spherical" and dim == 3
-            else (
-                1
-                if (
-                    g == "annular"
-                    and dim >= 2
-                    or g == "cylindrical"
-                    and dim == 3
-                )
-                else None
-            )
-        )
+        azimuth = azimuthal_axis(c)
         if (
             azimuth is not None
             and result[2 * azimuth]["type"] == "periodic"

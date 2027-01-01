@@ -111,11 +111,14 @@ def normal_shock_states(mach=2.0, gamma=1.4):
     )
 
 
-def make_session(kind, n, dimension, kernel):
+def make_session(kind, n, dimension, flux):
     """Initialize verification using independent reference data."""
     from .torchSession import Simulation
 
-    options = dict(t_end=0.05, boundaries=["Periodic"] * dimension)
+    if flux not in ("hllc", "rusanov"):
+        raise ValueError("Choose the hllc or rusanov flux")
+    faces = ["periodic"] * dimension
+    options = dict(t_end=0.05, flux=flux)
     if kind == "vortex":
         state = vortex_average(n, dimension=dimension)
         lengths = [10.0, 10.0] + ([1.0] if dimension == 3 else [])
@@ -137,31 +140,26 @@ def make_session(kind, n, dimension, kernel):
             )
         state = conservative_average(p)
         lengths = [1.0] * dimension
-        options["boundaries"] = ["Open"] + ["Periodic"] * (dimension - 1)
-    else:
-        raise ValueError("Unknown verification case")
-    if kernel not in ("hllc", "metric"):
-        raise ValueError("Choose hllc or metric")
-    if kernel == "metric":
+        inlet = [float(upstream[0]), float(upstream[1])]
+        inlet += [0.0] * (dimension - 1) + [float(upstream[-1])]
         faces = {
             a + edge: "periodic"
-            for a in "xyz"[:dimension]
+            for a in "yz"[: dimension - 1]
             for edge in ("_min", "_max")
         }
-        if kind == "shock":
-            inlet = [float(upstream[0]), float(upstream[1])]
-            inlet += [0.0] * (dimension - 1) + [float(upstream[-1])]
-            faces["x_min"] = dict(type="inflow", primitive=inlet)
-            faces["x_max"] = dict(
-                type="pressure_outlet", pressure=float(downstream[-1])
-            )
-        options["face_boundaries"] = faces
+        faces["x_min"] = dict(type="inflow", primitive=inlet)
+        faces["x_max"] = dict(
+            type="pressure_outlet", pressure=float(downstream[-1])
+        )
+    else:
+        raise ValueError("Unknown verification case")
+    options["boundaries"] = faces
     return Simulation(as_primitive(state), lengths, **options)
 
 
-def measure_case(kind, n, dimension, kernel):
+def measure_case(kind, n, dimension, flux):
     """Record analytic errors and conservation balance for one mesh."""
-    session = make_session(kind, n, dimension, kernel)
+    session = make_session(kind, n, dimension, flux)
     initial = session.state.copy()
     session.run()
     if kind == "vortex":
@@ -175,7 +173,7 @@ def measure_case(kind, n, dimension, kernel):
     record = dict(
         case=kind,
         dimension=dimension,
-        kernel=kernel,
+        flux=flux,
         counts=session.config["counts_xyz"],
         time=session.time,
         steps=session.steps,
@@ -194,54 +192,115 @@ def measure_case(kind, n, dimension, kernel):
     return record
 
 
+def adaptive_advection(n, dimension, flux):
+    """Entropy wave advected across a fixed coarse/fine interface."""
+    from .torchSession import Simulation
+
+    x = (np.arange(n) + 0.5) / n
+    p = np.ones((dimension + 2, *([4] * (dimension - 1)), n))
+    p[0] = 1 + 0.2 * np.sinc(1 / n) * np.sin(2 * np.pi * x)
+    p[1:-1] = 0
+    p[1] = 0.5
+    session = Simulation(
+        p,
+        [1.0] * dimension,
+        boundaries=["periodic"] * dimension,
+        t_end=0.1,
+        flux=flux,
+    ).to_adaptive(
+        max_level=1,
+        refine_threshold=1,
+        coarsen_threshold=0,
+        regrid_every=10000,
+    )
+    session.regrid(refine=session.mesh.centers[:, 0] < 0.5, coarsen=False)
+    session.run()
+    x, w = session.mesh.centers[:, 0], session.mesh.widths[:, 0]
+    exact = 1 + 0.2 * np.sinc(w) * np.sin(
+        2 * np.pi * (x - 0.5 * session.time)
+    )
+    error = np.sum(abs(session.state[0] - exact) * session.mesh.volumes)
+    return dict(
+        case="adaptive_advection",
+        dimension=dimension,
+        flux=flux,
+        counts=session.config["counts_xyz"],
+        leaves=len(session.mesh.keys),
+        time=session.time,
+        steps=session.steps,
+        density_l1=float(error),
+        balance_linf=float(np.max(np.abs(session.balance_residual))),
+    )
+
+
+STUDIES = (
+    # case, dimensions, full meshes, quick meshes, minimum order
+    ("vortex", (2, 3), (24, 48, 96), (16, 32), 1.0),
+    ("acoustic", (1, 2, 3), (12, 24, 48), (8, 16), 1.0),
+    ("shock", (1, 2, 3), (80, 160, 320), (40, 80), 0.6),
+    ("adaptive_advection", (1, 2, 3), (16, 32, 64), (12, 24), 1.7),
+)
+ROUNDOFF = 5e-13
+
+
+def verify_case(kind, dimension, flux, meshes, minimum_order):
+    """Mesh study of one case: its check and one record per mesh."""
+    if kind == "adaptive_advection":
+        group = [adaptive_advection(n, dimension, flux) for n in meshes]
+    else:
+        group = [measure_case(kind, n, dimension, flux) for n in meshes]
+    errors = [r["density_l1"] for r in group]
+    orders = [
+        float(np.log2(a / b)) if min(a, b) > ROUNDOFF else None
+        for a, b in zip(errors[:-1], errors[1:])
+    ]
+    if kind == "shock":
+        # The position of a captured shock inside its cells makes
+        # single orders oscillate: require decreasing errors and the
+        # mean order.
+        ok = min(orders) > 0 and np.mean(orders) > minimum_order
+    else:
+        ok = all(
+            b <= ROUNDOFF or (order is not None and order > minimum_order)
+            for b, order in zip(errors[1:], orders)
+        )
+    for row in group:
+        ok &= row["balance_linf"] < 2e-10
+        if kind == "shock":
+            ok &= row["plateau_linf"] < 0.03
+            ok &= row["shock_position_error"] < 2 / meshes[0]
+    check = dict(
+        case=kind,
+        dimension=dimension,
+        flux=flux,
+        observed_density_orders=orders,
+        passed=bool(ok),
+    )
+    return check, group
+
+
 def verification_report(quick=False):
-    """Mesh studies for both kernels, with no timing criteria."""
-    rows = []
-    checks = []
-    for kernel in ("hllc", "metric"):
-        for kind, dimensions, meshes in (
-            ("vortex", (2, 3), (16, 32) if quick else (24, 48, 96)),
-            ("acoustic", (1, 2, 3), (8, 16) if quick else (12, 24, 48)),
-            ("shock", (1, 2, 3), (40, 80) if quick else (80, 160, 320)),
-        ):
+    """Mesh studies for both fluxes, with no timing criteria."""
+    rows, checks = [], []
+    for flux in ("hllc", "rusanov"):
+        for kind, dimensions, full, small, order in STUDIES:
             for dimension in dimensions:
-                group = [
-                    measure_case(kind, n, dimension, kernel) for n in meshes
-                ]
-                errors = [r["density_l1"] for r in group]
-                floor = 5e-13
-                orders = [
-                    float(np.log2(a / b)) if min(a, b) > floor else None
-                    for a, b in zip(errors[:-1], errors[1:])
-                ]
-                minimum_order = 0.6 if kind == "shock" else 1.0
-                if not quick and kind == "acoustic" and dimension == 1:
-                    minimum_order = 1.6
-                ok = all(
-                    b <= floor or (order is not None and order > minimum_order)
-                    for b, order in zip(errors[1:], orders)
+                smooth_1d = kind == "acoustic" and dimension == 1
+                check, group = verify_case(
+                    kind,
+                    dimension,
+                    flux,
+                    small if quick else full,
+                    1.6 if smooth_1d and not quick else order,
                 )
-                for row in group:
-                    ok &= row["balance_linf"] < 2e-10
-                    if kind == "shock":
-                        ok &= row["plateau_linf"] < 0.03
-                        ok &= row["shock_position_error"] < 2 / meshes[0]
-                checks.append(
-                    dict(
-                        case=kind,
-                        dimension=dimension,
-                        kernel=kernel,
-                        observed_density_orders=orders,
-                        passed=bool(ok),
-                    )
-                )
+                checks.append(check)
                 rows.extend(group)
     return dict(
-        schema_version=1,
+        schema_version=2,
         suite="TORCH analytic verification",
+        implementation="python",
+        runtime=platform.python_version(),
         quick=quick,
-        python=platform.python_version(),
-        numpy=np.__version__,
         passed=all(check["passed"] for check in checks),
         checks=checks,
         results=rows,

@@ -1,19 +1,22 @@
 """Balanced dyadic leaf meshes and exact orthogonal box metrics."""
 
-from itertools import product
 import numpy as np
 
 
+DEFAULTS = dict(
+    max_level=2,
+    min_level=0,
+    refine_threshold=0.08,
+    coarsen_threshold=0.02,
+    regrid_every=3,
+    max_cells=100000,
+    order=2,
+)
+
+
 def settings(**overrides):
-    result = dict(
-        max_level=2,
-        min_level=0,
-        refine_threshold=0.08,
-        coarsen_threshold=0.02,
-        regrid_every=3,
-        max_cells=100000,
-        order=2,
-    )
+    """Validated adaptivity settings with defaults filled in."""
+    result = dict(DEFAULTS)
     if set(overrides) - set(result):
         raise ValueError("Unknown adaptivity option")
     result.update(overrides)
@@ -41,21 +44,24 @@ def settings(**overrides):
     return result
 
 
-def children(key):
-    level, *index = key
-    return [
-        (level + 1, *(2 * i + b for i, b in zip(index, bits[::-1])))
-        for bits in product((0, 1), repeat=len(index))
-    ]
+def child_offsets(dimension):
+    """Child index offsets of a refined leaf, first axis fastest."""
+    return np.indices((2,) * dimension).reshape(dimension, -1)[::-1].T
 
 
-def canonical(keys):
-    keys = np.asarray(keys, dtype=np.int64)
-    return keys[
-        np.lexsort(
-            tuple(keys[:, k] for k in range(1, keys.shape[1])) + (keys[:, 0],)
-        )
-    ]
+def children(keys):
+    """Keys of all children, shape ``(parents, 2**d, d+1)``."""
+    keys = np.atleast_2d(np.asarray(keys, dtype=np.int64))
+    offsets = child_offsets(keys.shape[1] - 1)
+    result = np.empty((len(keys), len(offsets), keys.shape[1]), np.int64)
+    result[:, :, 0] = keys[:, None, 0] + 1
+    result[:, :, 1:] = 2 * keys[:, None, 1:] + offsets
+    return result
+
+
+def canonical_order(keys):
+    """Leaf ordering: level, then z, y, x with x fastest."""
+    return np.lexsort((*keys[:, 1:].T, keys[:, 0]))
 
 
 def volume(c, low, high):
@@ -115,82 +121,52 @@ def area(c, direction, position, low, high):
 
 
 class LeafMesh:
-    """A forest of quad/octrees, with one shared flux per subface."""
+    """A forest of binary, quad or octrees with one flux per subface.
 
-    def __init__(self, config, keys=None, validate=True):
+    Faces are grouped by direction (``ranges[k]``). ``left``/``right``
+    hold the adjacent leaves, or -1 outside the domain.
+    """
+
+    def __init__(self, config, keys=None):
         self.config = config
         self.dimension = d = config["dimension"]
         self.options = settings(**config["amr"])
         self.max_level = self.options["max_level"]
         counts = np.array(config["counts_xyz"], dtype=np.int64)
-        if np.prod(counts) > self.options["max_cells"]:
-            raise ValueError("AMR capacity is smaller than the base mesh")
-        if (
-            np.prod(counts) * 2 ** (d * self.options["min_level"])
-            > self.options["max_cells"]
-        ):
+        capacity = self.options["max_cells"]
+        if np.prod(counts) * 2 ** (d * self.options["min_level"]) > capacity:
             raise ValueError("AMR capacity cannot cover the minimum level")
         if keys is None:
             indices = np.indices(tuple(counts[::-1])).reshape(d, -1)[::-1].T
-            keys = np.column_stack(
-                (np.zeros(len(indices), dtype=int), indices)
-            )
+            keys = np.insert(indices, 0, 0, axis=1)
         keys = np.asarray(keys)
         if (
             keys.ndim != 2
             or keys.shape[1] != d + 1
             or keys.dtype.kind not in "iu"
-            or len(keys) == 0
-            or len(keys) > self.options["max_cells"]
+            or not 0 < len(keys) <= capacity
         ):
             raise ValueError("Invalid adaptive leaf keys/count")
-        self.keys = canonical(keys)
-        self.levels = self.keys[:, 0]
-        if np.any((self.levels < 0) | (self.levels > self.max_level)):
+        keys = keys.astype(np.int64)
+        self.keys = keys = keys[canonical_order(keys)]
+        self.levels = levels = keys[:, 0]
+        if np.any((levels < 0) | (levels > self.max_level)):
             raise ValueError("Leaf level is outside configured bounds")
-        if np.any(self.keys[:, 1:] < 0) or np.any(
-            self.keys[:, 1:] >= counts * (2 ** self.levels[:, None])
+        if np.any(keys[:, 1:] < 0) or np.any(
+            keys[:, 1:] >= counts * 2 ** levels[:, None]
         ):
             raise ValueError("Leaf indices are outside the domain")
-        self.lookup = {tuple(key): i for i, key in enumerate(self.keys)}
-        if len(self.lookup) != len(self.keys):
-            raise ValueError("Duplicate leaf keys")
-        if validate:
-            remaining = set(self.lookup)
-            for level in range(self.max_level, 0, -1):
-                parents = {
-                    (level - 1, *(v // 2 for v in key[1:]))
-                    for key in remaining
-                    if key[0] == level
-                }
-                for parent in parents:
-                    group = set(children(parent))
-                    if group <= remaining:
-                        if parent in remaining:
-                            raise ValueError("Overlapping adaptive cells")
-                        remaining.difference_update(group)
-                        remaining.add(parent)
-            roots = {
-                tuple(key)
-                for key in np.column_stack(
-                    (
-                        np.zeros(int(np.prod(counts)), dtype=int),
-                        np.indices(tuple(counts[::-1])).reshape(d, -1)[::-1].T,
-                    )
-                )
-            }
-            if remaining != roots:
-                raise ValueError(
-                    "Adaptive leaves overlap or leave domain holes"
-                )
-        scale = 2 ** (self.max_level - self.levels)
-        self.integer_low = self.keys[:, 1:] * scale[:, None]
-        self.integer_high = self.integer_low + scale[:, None]
         self.total = counts * 2**self.max_level
+        self._stride = np.concatenate(([1], np.cumprod(self.total)))
+        self._codes = self._encode(levels, keys[:, 1:])
+        self._validate_cover(counts)
+
+        scale = 2 ** (self.max_level - levels)[:, None]
+        low = keys[:, 1:] * scale
         self.unit = np.array(config["lengths_xyz"]) / self.total
         self.origin = np.array(config["origins_xyz"])
-        self.low = self.origin + self.integer_low * self.unit
-        self.high = self.origin + self.integer_high * self.unit
+        self.low = self.origin + low * self.unit
+        self.high = self.origin + (low + scale) * self.unit
         self.centers = 0.5 * (self.low + self.high)
         self.widths = self.high - self.low
         self.volumes = volume(config, self.low, self.high)
@@ -206,167 +182,201 @@ class LeafMesh:
                 for k in range(d)
             ]
         )
-        self._topology()
+        self._topology(counts, low, scale)
+        self._incidence()
 
-    def _find(self, point):
-        for level in range(self.max_level + 1):
-            size = 2 ** (self.max_level - level)
-            index = tuple(np.floor(point / size).astype(int))
-            found = self.lookup.get((level, *index))
-            if found is not None:
-                return found
-        raise ValueError("Adaptive mesh has an uncovered neighbor")
+    def _encode(self, level, index):
+        # Codes increase in canonical order, so lookups use bisection.
+        return level * self._stride[-1] + index @ self._stride[:-1]
 
-    def _topology(self):
-        c, d = self.config, self.dimension
-        periodic = [
-            c["face_boundaries"][2 * k]["type"] == "periodic" for k in range(d)
-        ]
-        left, right, directions, lows, highs, positions, sides = (
-            [] for _ in range(7)
+    def _find(self, level, index):
+        """Leaf numbers with these keys, or -1 where absent."""
+        code = self._encode(level, index)
+        position = np.searchsorted(self._codes, code)
+        position[position == len(self._codes)] = 0
+        return np.where(self._codes[position] == code, position, -1)
+
+    def _validate_cover(self, counts):
+        if np.any(np.diff(self._codes) == 0):
+            raise ValueError("Duplicate leaf keys")
+        level, index = self.levels, self.keys[:, 1:]
+        ids = np.arange(len(level))
+        for _ in range(self.max_level):
+            ids = ids[level[ids] > 0]
+            level = level - 1
+            index = index // 2
+            if len(ids) and np.any(self._find(level[ids], index[ids]) >= 0):
+                raise ValueError("Overlapping adaptive cells")
+        root = self.keys[:, 1:] // 2 ** self.levels[:, None]
+        strides = np.concatenate(([1], np.cumprod(counts)[:-1]))
+        covered = np.bincount(
+            root @ strides,
+            0.5 ** (self.dimension * self.levels),
+            minlength=int(np.prod(counts)),
         )
+        if np.any(covered != 1):
+            raise ValueError("Adaptive leaves leave domain holes")
 
-        def emit(i, j, k, lo, hi, position, side=0):
+    def _topology(self, counts, low, scale):
+        c, d = self.config, self.dimension
+        levels, index = self.levels, self.keys[:, 1:]
+        everything = np.arange(len(levels))
+        left, right, lows, highs, position = [], [], [], [], []
+        self.ranges, start = [], 0
+
+        def emit(i, j, lo, hi, at):
             left.append(i)
             right.append(j)
-            directions.append(k)
-            lows.append(lo.copy())
-            highs.append(hi.copy())
-            positions.append(position)
-            sides.append(side)
+            lows.append(lo)
+            highs.append(hi)
+            position.append(at)
 
-        def match(i, k, lo, hi, position):
-            point = 0.5 * (lo + hi)
-            point[k] = (position + 0.5) % self.total[k]
-            j = self._find(point)
-            if np.all(
-                self.integer_low[j, np.arange(d) != k] <= lo[np.arange(d) != k]
-            ) and np.all(
-                self.integer_high[j, np.arange(d) != k]
-                >= hi[np.arange(d) != k]
-            ):
-                emit(i, j, k, lo, hi, position)
-                return
-            transverse = [a for a in range(d) if a != k]
-            middle = (lo + hi) // 2
-            for bits in product((0, 1), repeat=len(transverse)):
-                lower, upper = lo.copy(), hi.copy()
-                for a, bit in zip(transverse, bits):
-                    if bit:
-                        lower[a] = middle[a]
-                    else:
-                        upper[a] = middle[a]
-                match(i, k, lower, upper, position)
-
-        for i in range(len(self.keys)):
-            for k in range(d):
-                lo, hi = (
-                    self.integer_low[i].copy(),
-                    self.integer_high[i].copy(),
-                )
-                position = hi[k]
-                if position == self.total[k] and not periodic[k]:
-                    emit(i, -1, k, lo, hi, position, 1)
-                else:
-                    match(i, k, lo, hi, position)
-                if lo[k] == 0 and not periodic[k]:
-                    emit(-1, i, k, lo, hi, 0, -1)
-        self.left, self.right = np.array(left), np.array(right)
-        self.directions, self.sides = np.array(directions), np.array(sides)
-        self.face_low = self.origin + np.array(lows) * self.unit
-        self.face_high = self.origin + np.array(highs) * self.unit
-        self.face_positions = (
-            self.origin[self.directions]
-            + np.array(positions) * self.unit[self.directions]
-        )
-        self.face_areas = np.empty(len(left))
-        face_center = 0.5 * (self.face_low + self.face_high)
-        face_center[np.arange(len(left)), self.directions] = (
-            self.face_positions
-        )
-        self.offset_left = face_center - self.centers[np.maximum(self.left, 0)]
-        self.offset_right = (
-            face_center - self.centers[np.maximum(self.right, 0)]
-        )
         for k in range(d):
-            mask = self.directions == k
-            self.face_areas[mask] = area(
-                c,
-                k,
-                self.face_positions[mask],
-                self.face_low[mask],
-                self.face_high[mask],
+            first = len(left)
+            neighbor = index.copy()
+            neighbor[:, k] += 1
+            extent = counts[k] * 2**levels
+            outside = neighbor[:, k] == extent
+            high = low + scale
+            if c["face_boundaries"][2 * k]["type"] == "periodic":
+                neighbor[outside, k] = 0
+                ids = everything
+            else:
+                ids = everything[~outside]
+                edge = everything[outside]
+                none = np.full(len(edge), -1)
+                emit(edge, none, low[edge], high[edge], high[edge, k])
+                edge = everything[index[:, k] == 0]
+                none = np.full(len(edge), -1)
+                emit(none, edge, low[edge], high[edge], low[edge, k])
+            # The neighbor is at the same level, one coarser or one
+            # finer; anything else violates the 2:1 balance.
+            found = self._find(levels[ids], neighbor[ids])
+            coarser = (found < 0) & (levels[ids] > 0)
+            some = ids[coarser]
+            found[coarser] = self._find(levels[some] - 1, neighbor[some] // 2)
+            whole = found >= 0
+            some = ids[whole]
+            emit(some, found[whole], low[some], high[some], high[some, k])
+            some = ids[~whole]
+            if len(some):
+                half = scale[some] // 2
+                for bits in child_offsets(d):
+                    if bits[k]:
+                        continue
+                    found = self._find(
+                        levels[some] + 1, 2 * neighbor[some] + bits
+                    )
+                    if np.any(found < 0):
+                        raise ValueError(
+                            "Adaptive mesh must be face-balanced 2:1"
+                        )
+                    lo = low[some] + bits * half
+                    emit(some, found, lo, lo + half, high[some, k])
+            count = sum(len(v) for v in left[first:])
+            self.ranges.append(slice(start, start + count))
+            start += count
+        self.left, self.right = np.concatenate(left), np.concatenate(right)
+        self.directions = np.repeat(
+            np.arange(d), [r.stop - r.start for r in self.ranges]
+        )
+        self.sides = (self.right < 0).astype(int) - (self.left < 0)
+        self.interior = self.sides == 0
+        self.face_low = self.origin + np.concatenate(lows) * self.unit
+        self.face_high = self.origin + np.concatenate(highs) * self.unit
+        position = np.concatenate(position)
+        center = 0.5 * (self.face_low + self.face_high)
+        self.face_areas = np.empty(len(self.left))
+        for k, r in enumerate(self.ranges):
+            center[r, k] = self.origin[k] + position[r] * self.unit[k]
+            self.face_areas[r] = area(
+                c, k, center[r, k], self.face_low[r], self.face_high[r]
             )
-            valid = mask & (self.left >= 0)
-            self.offset_left[valid, k] = 0.5 * self.widths[self.left[valid], k]
-            valid = mask & (self.right >= 0)
-            self.offset_right[valid, k] = (
-                -0.5 * self.widths[self.right[valid], k]
-            )
-        self.interior = (self.left >= 0) & (self.right >= 0)
-        if np.any(
-            abs(
-                self.levels[self.left[self.interior]]
-                - self.levels[self.right[self.interior]]
-            )
-            > 1
-        ):
-            raise ValueError("Adaptive mesh must be face-balanced 2:1")
+        self.offset_left = center - self.centers[self.left]
+        self.offset_right = center - self.centers[self.right]
+        for k, r in enumerate(self.ranges):
+            # Normal offsets are exact half widths, also across a
+            # periodic seam.
+            self.offset_left[r, k] = 0.5 * self.widths[self.left[r], k]
+            self.offset_right[r, k] = -0.5 * self.widths[self.right[r], k]
         self.displacement = self.offset_left - self.offset_right
-        lower = self.left < 0
-        upper = self.right < 0
+        lower, upper = self.left < 0, self.right < 0
         self.displacement[lower] = -2 * self.offset_right[lower]
         self.displacement[upper] = 2 * self.offset_left[upper]
-        self._gradient_matrix()
 
-    def _gradient_matrix(self):
-        d = self.dimension
-        delta = self.displacement
-        self.weights = 1 / np.sum(delta**2, axis=1)
-        matrix = np.zeros((len(self.keys), d, d))
-        contribution = (
-            self.weights[:, None, None] * delta[:, :, None] * delta[:, None, :]
+    def _incidence(self):
+        """Leaf-face pairs sorted by leaf for segment reductions."""
+        on_left = np.flatnonzero(self.left >= 0)
+        on_right = np.flatnonzero(self.right >= 0)
+        cells = np.concatenate((self.left[on_left], self.right[on_right]))
+        order = np.argsort(cells, kind="stable")
+        self.pair_cells = cells[order]
+        self.pair_starts = np.flatnonzero(np.diff(self.pair_cells, prepend=-1))
+        # Positions in the concatenation of all left and right states.
+        self.pair_faces = np.concatenate(
+            (on_left, on_right + len(self.left))
+        )[order]
+        self.pair_offsets = np.concatenate(
+            (self.offset_left, self.offset_right)
+        )[self.pair_faces].T
+        delta = self.displacement.T
+        self.weighted_displacement = delta / np.sum(delta**2, axis=0)
+        matrix = self.gather(
+            np.add,
+            (delta[:, None] * self.weighted_displacement[None]).reshape(
+                self.dimension**2, -1
+            ),
         )
-        for indices in (self.left, self.right):
-            mask = indices >= 0
-            np.add.at(matrix, indices[mask], contribution[mask])
-        self.inverse = np.linalg.inv(matrix)
+        self.inverse = np.linalg.inv(
+            matrix.T.reshape(-1, self.dimension, self.dimension)
+        ).transpose(1, 2, 0)
 
-    def gradients(self, values, left, right, bounded=True):
-        """Least-squares slopes with a cellwise extrema limiter."""
-        d = self.dimension
+    def gather(self, operation, values, right=None):
+        """Reduce face values over the faces of every leaf.
+
+        ``right`` optionally gives different values seen by the leaf on
+        the right side of each face.
+        """
+        both = np.concatenate(
+            (values, values if right is None else right), axis=-1
+        )
+        return operation.reduceat(
+            both[..., self.pair_faces], self.pair_starts, axis=-1
+        )
+
+    def gradients(self, values, left, right):
+        """Least-squares slopes with a cellwise extrema limiter.
+
+        ``left``/``right`` are the unreconstructed face states. Returns
+        ``gradient[direction, component, leaf]`` and the reconstructed
+        ``left`` and ``right`` increments.
+        """
         difference = right - left
-        vector = np.zeros((len(self.keys), d, values.shape[0]))
-        contribution = (
-            self.weights[:, None, None]
-            * self.displacement[:, :, None]
-            * difference.T[:, None, :]
+        vector = np.stack(
+            [
+                self.gather(np.add, w * difference)
+                for w in self.weighted_displacement
+            ]
         )
-        low, high = values.T.copy(), values.T.copy()
-        for indices, neighbor in ((self.left, right), (self.right, left)):
-            mask = indices >= 0
-            np.add.at(vector, indices[mask], contribution[mask])
-            np.minimum.at(low, indices[mask], neighbor.T[mask])
-            np.maximum.at(high, indices[mask], neighbor.T[mask])
-        gradient = np.einsum("nij,njk->nik", self.inverse, vector)
-        if bounded:
-            theta = np.ones_like(values.T)
-            for indices, offset in (
-                (self.left, self.offset_left),
-                (self.right, self.offset_right),
-            ):
-                mask = indices >= 0
-                ids = indices[mask]
-                change = np.einsum("nd,ndv->nv", offset[mask], gradient[ids])
-                allowed = np.where(
-                    change >= 0,
-                    high[ids] - values.T[ids],
-                    low[ids] - values.T[ids],
-                )
-                ratio = np.ones_like(change)
-                np.divide(
-                    allowed, change, out=ratio, where=abs(change) > 1e-14
-                )
-                np.minimum.at(theta, ids, np.clip(ratio, 0, 1))
-            gradient *= theta[:, None, :]
-        return gradient
+        gradient = np.einsum("ijn,jvn->ivn", self.inverse, vector)
+        low = np.minimum(values, self.gather(np.minimum, right, left))
+        high = np.maximum(values, self.gather(np.maximum, right, left))
+        change = sum(
+            offset * g[:, self.pair_cells]
+            for offset, g in zip(self.pair_offsets, gradient)
+        )
+        allowed = np.where(
+            change >= 0,
+            (high - values)[:, self.pair_cells],
+            (low - values)[:, self.pair_cells],
+        )
+        ratio = np.ones_like(change)
+        np.divide(allowed, change, out=ratio, where=abs(change) > 1e-14)
+        theta = np.minimum(
+            1.0, np.minimum.reduceat(ratio, self.pair_starts, axis=1)
+        )
+        gradient *= theta
+        change *= theta[:, self.pair_cells]
+        increments = np.zeros((len(values), 2 * len(self.left)))
+        increments[:, self.pair_faces] = change
+        return gradient, *np.split(increments, 2, axis=1)

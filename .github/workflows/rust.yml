@@ -1,0 +1,50 @@
+name: Rust
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # Replace older PR runs; every main/manual run keeps its own group.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  rust:
+    name: Rust 1D/2D/3D and GUI tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+      - name: Check style
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --all-targets --no-default-features -- -D warnings
+      - name: Run Rust numerical and GUI tests
+        run: cargo test --locked
+      - name: Verify independent analytic references
+        run: cargo run --locked --release -- verify --quick
+      - name: Record performance measurements
+        run: cargo run --locked --release -- benchmark --quick --workers 1 2
+      - name: Preserve verification and performance reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: rust-reports
+          path: rust/out/*.json
+          if-no-files-found: ignore

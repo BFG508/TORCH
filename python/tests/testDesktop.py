@@ -20,22 +20,22 @@ else:
 
 from cfdSolver import Simulation
 from cfdSolver.torchIO import TemporalWriter
+from cfdSolver.torchPresets import TEMPLATES
 from desktop.controller import SessionRunner
-from desktop.export import export_session
+from cfdSolver.torchIO import export_session
 from desktop.model import (
     config_spec,
     create_session,
     defaults,
-    face_keys,
     history_frames,
     presets,
 )
-from desktop.view import draw_session, session_plane
+from cfdSolver.torchView import draw_session, session_plane
 
 
 class DesktopModelTests(unittest.TestCase):
     def test_all_geometry_presets_have_valid_local_states(self):
-        for dim in (2, 3):
+        for dim in (1, 2, 3):
             for geometry in (
                 "cartesian",
                 "cylindrical",
@@ -51,11 +51,11 @@ class DesktopModelTests(unittest.TestCase):
                     )
                     self.assertTrue(np.isfinite(s.state).all())
                     self.assertTrue(np.all(s.primitive[[0, -1]] > 0))
-                    if geometry != "cartesian":
+                    if name in TEMPLATES:
                         np.testing.assert_allclose(
                             s.primitive[0], spec["density"]
                         )
-                    if name == "Rotating equilibrium":
+                    if name == "rotating_equilibrium":
                         p = s.primitive
                         speed = np.sqrt(np.sum(p[1:-1] ** 2, axis=0))
                         np.testing.assert_allclose(

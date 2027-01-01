@@ -1,7 +1,4 @@
-"""
-Checkpoint/restart contracts, old-driver parity and independent output
-readers.
-"""
+"""Checkpoint/restart contracts and independent output readers."""
 
 import copy
 import json
@@ -27,9 +24,6 @@ from cfdSolver.torchIO import (
     write_xdmf,
     TemporalWriter,
 )
-from cfdSolver.torchSolver import run_simulation
-from cfdSolver.torchSolver2D import run_torch_solver_2d
-from cfdSolver.torchSolver3D import run_torch_solver_3d
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -45,37 +39,47 @@ def example(dim, reactive=False, model="arrhenius"):
         p,
         [1.0] * dim,
         t_end=1e-4 if reactive else 0.08,
-        boundaries=["Periodic"] * dim,
+        boundaries=["periodic"] * dim,
         reactive=reactive,
         kinetic_model=model,
     )
 
 
 class SessionTests(unittest.TestCase):
-    def test_solver_family_12_loads_and_is_upgraded_on_save(self):
+    def test_every_released_checkpoint_family_loads_and_upgrades(self):
+        files = sorted((ROOT / "fixtures/legacy").glob("v*.h5"))
+        self.assertGreaterEqual(len(files), 8)
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "family12.h5"
-            original = example(1)
-            original.run(step_limit=1)
-            original.save(path)
-            with h5py.File(path, "r+") as handle:
-                meta = json.loads(bytes(handle["metadata"][:]).decode())
-                self.assertEqual(meta["solver_version"], "1.4")
-                meta["solver_version"] = "1.2"
-                del handle["metadata"]
-                handle["metadata"] = np.frombuffer(
-                    json.dumps(meta).encode(), dtype=np.uint8
-                )
-            loaded = Simulation.load(path)
-            np.testing.assert_array_equal(loaded.state, original.state)
-            np.testing.assert_array_equal(
-                loaded.boundary_integral, original.boundary_integral
+            for path in files:
+                with self.subTest(path=path.name):
+                    s = Simulation.load(path)
+                    self.assertNotIn("variant", s.config)
+                    self.assertNotIn("boundaries_xyz", s.config)
+                    s.run(step_limit=2)
+                    scale = np.maximum(np.abs(s.initial_integral), 1)
+                    self.assertLess(
+                        np.max(np.abs(s.balance_residual) / scale), 1e-12
+                    )
+                    saved = Path(directory) / path.name
+                    s.save(saved)
+                    with h5py.File(saved) as handle:
+                        meta = json.loads(bytes(handle["metadata"][:]))
+                    self.assertEqual(meta["solver_version"], "3.0")
+                    np.testing.assert_array_equal(
+                        Simulation.load(saved).state, s.state
+                    )
+
+    def test_v2_rusanov_sessions_continue_bit_for_bit(self):
+        for name in ("annular_2d", "adaptive_2d"):
+            s = Simulation.load(ROOT / f"fixtures/legacy/v2.0_{name}.h5")
+            self.assertEqual(s.config["flux"], "rusanov")
+            s.run(step_limit=3)
+            expected = Simulation.load(
+                ROOT / f"fixtures/legacy/v2.0_{name}_plus3.h5"
             )
-            loaded.run()
-            loaded.save(path)
-            with h5py.File(path) as handle:
-                meta = json.loads(bytes(handle["metadata"][:]).decode())
-                self.assertEqual(meta["solver_version"], "1.4")
+            np.testing.assert_allclose(
+                s.state, expected.state, rtol=1e-13, atol=1e-14
+            )
 
     def test_restart_is_exact_in_all_dimensions_and_models(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -119,24 +123,6 @@ class SessionTests(unittest.TestCase):
                         )
                         self.assertEqual(restarted.steps, continuous.steps)
                         self.assertEqual(restarted.time, continuous.time)
-
-    def test_inert_sessions_match_legacy_drivers(self):
-        s = Simulation.preset("sod_standard", [40], t_end=0.05)
-        s.run()
-        legacy, t = run_simulation(
-            1, 40, 1, 0, 1, 0.125, 0, 0.1, c_cfl=0.4, t_corte=0.05
-        )
-        np.testing.assert_array_equal(s.state, legacy[:, :, -1])
-        for dim in (2, 3):
-            counts = [8, 6] if dim == 2 else [8, 6, 4]
-            preset = "2d_explosion" if dim == 2 else "3d_explosion"
-            s = Simulation.preset(preset, counts, t_end=0.02)
-            s.run()
-            if dim == 2:
-                r = run_torch_solver_2d(nx=8, ny=6, t_end=0.02, cfl=0.4)
-            else:
-                r = run_torch_solver_3d(nx=8, ny=6, nz=4, t_end=0.02, cfl=0.4)
-            np.testing.assert_allclose(s.state, r["u_final"], atol=1e-14)
 
     def test_periodic_output_does_not_change_integration(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -348,54 +334,30 @@ class SessionTests(unittest.TestCase):
     def test_cli_pause_restart_and_override_rejection(self):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
-            checkpoint = directory / "c.h5"
-            output = directory / "out.csv"
+            checkpoint = str(directory / "c.h5")
             cli = [sys.executable, str(ROOT / "python/torchCli.py")]
-            first = subprocess.run(
-                cli
-                + [
-                    "--preset",
-                    "sod_standard",
-                    "--n",
-                    "24",
-                    "--t_corte",
-                    ".08",
-                    "--stop_after_steps",
-                    "2",
-                    "--checkpoint",
-                    str(checkpoint),
-                    "--out",
-                    str(output),
-                ],
-                capture_output=True,
-                text=True,
+
+            def call(*options):
+                return subprocess.run(
+                    cli + list(options), capture_output=True, text=True
+                )
+
+            first = call(
+                "--preset", "sod_standard", "--cells", "24",
+                "--t-end", ".08", "--stop-after-steps", "2",
+                "--checkpoint", checkpoint,
             )
             self.assertEqual(first.returncode, 0, first.stderr)
-            self.assertIn("paused", first.stdout)
-            final = subprocess.run(
-                cli
-                + [
-                    "--restart",
-                    str(checkpoint),
-                    "--checkpoint",
-                    str(checkpoint),
-                    "--vtk",
-                    str(directory / "state.vtr"),
-                    "--xdmf",
-                    str(directory / "state.xdmf"),
-                    "--out",
-                    str(output),
-                ],
-                capture_output=True,
-                text=True,
+            self.assertIn("completed=False", first.stdout)
+            final = call(
+                "--restart", checkpoint, "--checkpoint", checkpoint,
+                "--vtk", str(directory / "state.vtr"),
+                "--xdmf", str(directory / "state.xdmf"),
+                "--csv", str(directory / "state.csv"),
             )
             self.assertEqual(final.returncode, 0, final.stderr)
             self.assertTrue(Simulation.load(checkpoint).completed)
-            invalid = subprocess.run(
-                cli + ["--restart", str(checkpoint), "--cfl", ".1"],
-                capture_output=True,
-                text=True,
-            )
+            invalid = call("--restart", checkpoint, "--cfl", ".1")
             self.assertEqual(invalid.returncode, 2)
 
 

@@ -1,12 +1,11 @@
 """Versioned, non-executable HDF5 checkpoints and streaming VTK/XDMF
 outputs.
 
-Schema 2 (and legacy schema 1) stores each conservative component as a
-flat float64
-vector with x varying fastest. Metadata is a UTF-8 JSON byte vector,
-avoiding
-MATLAB/HDF5 dimension reversal and implementation-specific object
-serialization.
+Uniform checkpoints (schema 2) store each conservative component as a
+flat float64 vector with x varying fastest. Metadata is a UTF-8 JSON
+byte vector, avoiding MATLAB/HDF5 dimension reversal and
+implementation-specific object serialization. See
+``spec/checkpoint.md`` for the complete format.
 """
 
 from .torchGeometry import (
@@ -24,7 +23,13 @@ from xml.etree import ElementTree as ET
 import h5py
 import numpy as np
 
+# Reading the umask requires setting it; restore it at once.
+_UMASK = os.umask(0o077)
+os.umask(_UMASK)
+
 SCHEMA_VERSION = 2
+SOLVER_FAMILY = "3.0"
+READABLE_UNIFORM = ((1, "1.1"), (2, "1.2"), (2, "1.4"), (2, SOLVER_FAMILY))
 FIELD_NAMES = {
     1: ["rho", "momentum_x", "energy"],
     2: ["rho", "momentum_x", "momentum_y", "energy"],
@@ -57,6 +62,7 @@ def _atomic(path, write):
         write(Path(temp))
         with open(temp, "rb") as handle:
             os.fsync(handle.fileno())
+        os.chmod(temp, 0o666 & ~_UMASK)
         os.replace(temp, path)
     finally:
         if os.path.exists(temp):
@@ -68,7 +74,7 @@ def metadata(session):
         from .torchAdaptiveIO import metadata as adaptive_metadata
 
         return adaptive_metadata(session)
-    from .torchSolver import physical_state
+    from .torchPhysics import physical_state
 
     session._validate_config()
     dim = session.config["dimension"]
@@ -104,7 +110,7 @@ def metadata(session):
     return dict(
         format="TORCH checkpoint",
         schema_version=SCHEMA_VERSION,
-        solver_version="1.4",
+        solver_version=SOLVER_FAMILY,
         geometry=session.config.get("geometry", "cartesian"),
         units="SI",
         layout="x-fastest",
@@ -235,7 +241,7 @@ def read_checkpoint(path):
     Validate schema, configuration and state before returning a session.
     """
     from .torchSession import Simulation
-    from .torchSolver import physical_state
+    from .torchPhysics import physical_state
 
     try:
         with h5py.File(path, "r") as handle:
@@ -276,7 +282,7 @@ def read_checkpoint(path):
                     )
                 )
             version = (meta.get("schema_version"), meta.get("solver_version"))
-            if version not in ((1, "1.1"), (2, "1.2"), (2, "1.4")):
+            if version not in READABLE_UNIFORM:
                 raise ValueError("Unsupported checkpoint schema/solver family")
             if version[0] == 1 and (
                 meta.get("geometry") != "cartesian"
@@ -292,17 +298,19 @@ def read_checkpoint(path):
                 "geometry", "cartesian"
             ):
                 raise ValueError("Checkpoint geometry/configuration mismatch")
+            from .torchSession import upgrade_config
+
             result = Simulation.__new__(Simulation)
-            result.config = meta["config"]
+            config = dict(meta["config"])
             for key in (
                 "counts_xyz",
                 "lengths_xyz",
                 "boundaries_xyz",
                 "origins_xyz",
             ):
-                if key not in result.config:
-                    continue
-                result.config[key] = list(np.atleast_1d(result.config[key]))
+                if key in config:
+                    config[key] = list(np.atleast_1d(config[key]))
+            result.config = upgrade_config(config)
             result._validate_config()
             dim = result.config["dimension"]
             shape = tuple(result.config["counts_xyz"][::-1])
@@ -606,6 +614,8 @@ class TemporalWriter:
                 )
             if self.data.get("schema_version") != 1:
                 raise ValueError("Unsupported output manifest version")
+            from .torchSession import upgrade_config
+
             for key in (
                 "counts_xyz",
                 "lengths_xyz",
@@ -617,6 +627,13 @@ class TemporalWriter:
                 self.data["config"][key] = list(
                     np.atleast_1d(self.data["config"][key])
                 )
+            self.data["config"] = json.loads(
+                _json(
+                    upgrade_config(
+                        self.data["config"], hasattr(session, "mesh")
+                    )
+                )
+            )
             previous_time = -1.0
             previous_step = -1
             for frame in self.data["frames"]:
@@ -731,3 +748,61 @@ class TemporalWriter:
             self.manifest,
             lambda temp: temp.write_text(_json(self.data), encoding="utf-8"),
         )
+
+
+def write_csv(path, session):
+    """Write cell-center coordinates, primitives and composition as CSV.
+
+    Columns: logical coordinates, ``p``, ``rho``, local velocities
+    ``u_<coordinate>``, adaptive leaf widths, level and volume, then
+    ``lambda``/``beta`` when present. Rows follow the state ordering
+    (x fastest for uniform grids, canonical leaf order for AMR).
+    """
+    import csv
+
+    path = Path(path)
+    labels = coordinates(session.config)
+    centers = [(a[:-1] + a[1:]) / 2 for a in grid_axes(session.config)]
+    grids = np.meshgrid(*centers[::-1], indexing="ij")[::-1]
+    if hasattr(session, "mesh"):
+        grids = list(session.mesh.centers.T)
+    primitive = session.primitive
+    names = labels + ["p", "rho"] + ["u_" + a for a in labels]
+    values = (
+        list(grids) + [primitive[-1], primitive[0]] + list(primitive[1:-1])
+    )
+    if hasattr(session, "mesh"):
+        names += ["width_" + a for a in labels] + [
+            "refinement_level",
+            "cell_volume",
+        ]
+        values += list(session.mesh.widths.T) + [
+            session.mesh.levels,
+            session.mesh.volumes,
+        ]
+    for name, value in (("lambda", session.lam), ("beta", session.beta)):
+        if value is not None:
+            names.append(name)
+            values.append(value)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(names)
+        writer.writerows(zip(*(v.ravel() for v in values)))
+    return str(path)
+
+
+def export_session(path, session):
+    """Write a session in the format named by the file suffix: CSV,
+    HDF5 checkpoint, VTK (.vtr/.vts/.vtu) or XDMF.
+    """
+    suffix = Path(path).suffix.lower()
+    if suffix in (".vtr", ".vts", ".vtu"):
+        return write_vtk(path, session)
+    if suffix in (".xdmf", ".xmf"):
+        return write_xdmf(path, session)
+    if suffix == ".h5":
+        return write_checkpoint(path, session)
+    if suffix == ".csv":
+        return write_csv(path, session)
+    raise ValueError("Choose CSV, HDF5, VTK or XDMF output")

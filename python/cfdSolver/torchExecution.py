@@ -23,7 +23,8 @@ class Execution:
         self.workers = validate_workers(workers)
 
     def map(self, function, items):
-        if self.workers == 1:
+        items = list(items)
+        if self.workers == 1 or len(items) == 1:
             yield from map(function, items)
             return
         if self.pool is None:

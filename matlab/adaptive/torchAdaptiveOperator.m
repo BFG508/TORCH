@@ -1,43 +1,76 @@
-function varargout = torchAdaptiveOperator(action,s,dt)
-% Global-step MUSCL/SSPRK2 on conservative shared coarse/fine subfaces.
-M=s.mesh;U=s.state;c=s.config;Q=zeros(0,size(U,2));if c.reactive,Q=s.lam;end
-workers=1;if isfield(s,'workers'),workers=s.workers;end
-if strcmp(action,'dt')
-    [L,R,gl,gr]=torchAdaptiveFaces(M,U,Q,c,true);rate=zeros(size(U,2),1);
-    for k=1:c.dimension
-        mask=M.directions==k;speed=max(abs(L(k+1,mask))+sqrt(gl(mask).*L(end,mask)./L(1,mask)),abs(R(k+1,mask))+sqrt(gr(mask).*R(end,mask)./R(1,mask)));
-        value=(speed.*M.areas(mask))';
-        for side=1:2,ids=M.left(mask);if side==2,ids=M.right(mask);end;active=ids>0;rate=rate+accumarray(ids(active),value(active),[size(U,2),1]);end
-    end
-    varargout={c.cfl/max(.5*rate'./M.volumes)};return;
-elseif strcmp(action,'rhs')
-    [du,dq,b,source]=rhs(M,U,Q,c,workers,false);varargout={du,dq,b,source};return;
+function varargout = torchAdaptiveOperator(action, U, Q, c, M, workers, dt)
+%TORCHADAPTIVEOPERATOR Finite volumes on adaptive leaves.
+%   Same actions and results as torchFiniteVolume, with the mesh M from
+%   torchAdaptiveMesh in place of the metric grid. All leaves share one
+%   global time step and one conservative flux per coarse/fine subface.
+if nargin < 6
+    workers = 1;
 end
-assert(strcmp(action,'advance'),'Unknown adaptive operation');
-rhoq=U(1,:).*Q;
-for first=[false,true]
-    [k1,q1,b1,s1]=rhs(M,U,Q,c,workers,first);stage=U+dt*k1;if ~torchAdaptivePhysical(stage),continue;end
-    stageq=(rhoq+dt*q1)./stage(1,:);if any(~isfinite(stageq(:))|stageq(:)<-1e-12|stageq(:)>1+1e-12),continue;end;stageq=max(0,min(1,stageq));
-    [k2,q2,b2,s2]=rhs(M,stage,stageq,c,workers,first);out=.5*(U+stage+dt*k2);if ~torchAdaptivePhysical(out),continue;end
-    finalq=.5*(rhoq+stage(1,:).*stageq+dt*q2)./out(1,:);if any(~isfinite(finalq(:))|finalq(:)<-1e-12|finalq(:)>1+1e-12),continue;end
-    varargout={out,max(0,min(1,finalq)),.5*dt*(b1+b2),.5*dt*(s1+s2)};return;
+switch action
+    case 'dt'
+        varargout = {stableStep(U, Q, c, M)};
+    case 'rhs'
+        [dU, dQ, boundary, source] = rates(U, Q, c, M, workers, false);
+        varargout = {dU, dQ, boundary, source};
+    case 'advance'
+        operator = @(U, Q, first) rates(U, Q, c, M, workers, first);
+        [U, Q, boundary, source] = torchAdvance(operator, U, Q, dt);
+        varargout = {U, Q, boundary, source};
+    otherwise
+        error('Unknown adaptive operation');
 end
-error('TORCH:AdaptivePositivity','Adaptive update lost positivity');
 end
 
-function [change,species,boundary,integrated]=rhs(M,U,Q,c,workers,first)
-[L,R,gl,gr,ql,qr]=torchAdaptiveFaces(M,U,Q,c,~first);F=zeros(size(L));N=size(U,2);
-for k=1:c.dimension,mask=M.directions==k;F(:,mask)=torchParallelFlux('rusanov',L(:,mask),R(:,mask),gl(mask),gr(mask),k,workers);end
-P=torchAdaptivePrimitive(U,Q,c);source=torchAdaptiveSource(M,P,c);change=source.*M.volumes;species=zeros(size(Q));boundary=zeros(size(U,1),1);weighted=F.*M.areas;
-for side=1:2
-    ids=M.left;sign=-1;outward=1;if side==2,ids=M.right;sign=1;outward=-1;end
-    mask=ids>0;
-    for v=1:size(U,1),change(v,:)=change(v,:)+sign*accumarray(ids(mask),weighted(v,mask)',[N,1])';end
-    boundary=boundary+outward*sum(weighted(:,M.sides==outward),2);
-    for q=1:size(Q,1)
-        upwind=ql(q,:);negative=F(1,:)<0;upwind(negative)=qr(q,negative);transport=weighted(1,:).*upwind;
-        species(q,:)=species(q,:)+sign*accumarray(ids(mask),transport(mask)',[N,1])';
+function dt = stableStep(U, Q, c, M)
+[L, R, gl, gr] = torchAdaptiveFaces(M, U, Q, c, true);
+speed = max(sqrt(gl .* L(end, :) ./ L(1, :)), 0);
+other = sqrt(gr .* R(end, :) ./ R(1, :));
+for k = 1:c.dimension
+    r = M.ranges{k};
+    speed(r) = max(speed(r) + abs(L(k+1, r)), other(r) + abs(R(k+1, r)));
+end
+rate = (speed .* M.areas) * M.touching;
+dt = c.cfl / max(0.5 * rate ./ M.volumes);
+end
+
+function [change, species, boundary, integrated] = ...
+        rates(U, Q, c, M, workers, firstOrder)
+BATCH_FACES = 16384;
+[L, R, gl, gr, ql, qr] = torchAdaptiveFaces(M, U, Q, c, ~firstOrder);
+jobs = cell(0, 2);
+for k = 1:c.dimension
+    r = M.ranges{k};
+    for start = 1:BATCH_FACES:numel(r)
+        jobs(end+1, :) = {k, r(start:min(end, start+BATCH_FACES-1))}; %#ok<AGROW>
     end
 end
-change=change./M.volumes;species=species./M.volumes;integrated=sum(source.*M.volumes,2);
+results = torchParallelMap(@torchFlux, 1, @arguments, size(jobs, 1), workers);
+F = zeros(size(L));
+for j = 1:size(jobs, 1)
+    F(:, jobs{j, 2}) = results{j}{1};
+end
+F = F .* M.areas;
+change = -(F * M.outflow) ./ M.volumes;
+species = zeros(size(Q));
+if ~isempty(Q)
+    carried = max(F(1, :), 0) .* ql + min(F(1, :), 0) .* qr;
+    species = -(carried * M.outflow) ./ M.volumes;
+end
+boundary = sum(F(:, M.sides == 1), 2) - sum(F(:, M.sides == -1), 2);
+integrated = zeros(size(U, 1), 1);
+if ~strcmp(c.geometry, 'cartesian')
+    source = torchMetricSource(torchPrimitive(U, torchGas(Q, c)), ...
+        M.divergence, c);
+    change = change + source;
+    integrated = sum(source .* M.volumes, 2);
+end
+
+    function args = arguments(j)
+        [direction, ids] = jobs{j, :};
+        if isscalar(gl)
+            args = {c.flux, L(:, ids), R(:, ids), gl, gr, direction};
+        else
+            args = {c.flux, L(:, ids), R(:, ids), gl(ids), gr(ids), direction};
+        end
+    end
 end
