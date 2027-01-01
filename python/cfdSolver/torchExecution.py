@@ -15,7 +15,7 @@ def validate_workers(workers):
 
 
 class Execution:
-    """Lazy thread pool; ordered results and at most workers live tasks.
+    """Ordered results from a thread pool created on first use.
     """
 
     def __init__(self, workers=1):
@@ -23,7 +23,8 @@ class Execution:
         self.workers = validate_workers(workers)
 
     def map(self, function, items):
-        if self.workers == 1:
+        items = list(items)
+        if self.workers == 1 or len(items) == 1:
             yield from map(function, items)
             return
         if self.pool is None:

@@ -1,29 +1,102 @@
-function [P,g,Q] = torchBoundaryGhost(P,g,Q,f,d,side,reactive)
-% Local normal characteristic conditions; side is outward normal sign.
-normal=d+1;kind=f.type;
-if strcmp(kind,'wall'),P(normal,:)=-P(normal,:);
-elseif any(strcmp(kind,{'inflow','stagnation_inlet'}))
-    interiorGamma=g;fraction=1;if isfield(f,'lambda'),fraction=f.lambda;end
-    if reactive,g(:)=(4.5-fraction)/(3.5-fraction);end
-    for k=1:size(Q,1),names={'lambda','beta'};value=1;if isfield(f,names{k}),value=f.(names{k});end;Q(k,:)=value;end
-    if strcmp(kind,'inflow'),P=repmat(f.primitive(:),1,size(P,2));
-    else
-        a=sqrt(interiorGamma.*P(end,:)./P(1,:));J=-side*P(normal,:)-2*a./(interiorGamma-1);a0sq=g*f.gas_constant*f.total_temperature;
-        A=(g+1)./(g-1);D=J.^2-A.*(.5*(g-1).*J.^2-a0sq);assert(all(D>=0),'No reservoir-inlet solution');
-        a=(-J+sqrt(D))./A;v=J+2*a./(g-1);choked=v>=a;
-        a(choked)=sqrt(2*a0sq(choked)./(g(choked)+1));v(choked)=a(choked);
-        assert(all(v>=0 & a>0),'Reservoir cannot supply inflow');P(2:end-1,:)=0;P(normal,:)=-side*v;
-        P(end,:)=f.total_pressure*(a.^2./a0sq).^(g./(g-1));P(1,:)=g.*P(end,:)./a.^2;
+function [P, g, Q] = torchBoundaryGhost(P, g, Q, f, d, side, c)
+%TORCHBOUNDARYGHOST Exterior face states from interior primitive columns.
+%   side is the outward normal sign along local direction d. Q holds one row
+%   per species (lambda, then beta); c is the session configuration.
+normal = d + 1;
+switch f.type
+    case 'wall'
+        P(normal, :) = -P(normal, :);
+    case {'inflow', 'stagnation_inlet'}
+        interior = {P, g, Q};
+        if c.reactive
+            g(:) = torchMixtureGamma(parameter(f, 'lambda'), c.chemistry);
+        end
+        Q = fillFractions(Q, f, true(1, size(Q, 2)));
+        if strcmp(f.type, 'inflow')
+            P = repmat(f.primitive(:), 1, size(P, 2));
+        elseif parameter(f, 'one_way', false)
+            closed = P(end, :) >= f.total_pressure;
+            P = expansion(P, g, f, normal, side);
+            P(:, closed) = interior{1}(:, closed);
+            P(normal, closed) = -P(normal, closed);
+            g(closed) = interior{2}(closed);
+            Q(:, closed) = interior{3}(:, closed);
+        else
+            P = reservoir(P, interior{2}, g, f, normal, side);
+        end
+    case 'pressure_outlet'
+        [P, g, Q] = outlet(P, g, Q, f, normal, side, c);
+end
+end
+
+function P = expansion(P, g, f, normal, side)
+% Isentropic expansion to the interior pressure, at most choked.
+power = g ./ (g - 1);
+total = f.total_pressure;
+throat = min(max(P(end, :), total * (2 ./ (g + 1)).^power), total);
+heat = f.gas_constant * f.total_temperature;
+ratio = (throat / total).^(1 ./ power);
+P(2:end-1, :) = 0;
+P(normal, :) = -side * sqrt(2 * power .* heat .* (1 - ratio));
+P(end, :) = throat;
+P(1, :) = throat ./ (heat * ratio);
+end
+
+function P = reservoir(P, interior, g, f, normal, side)
+% Subsonic inlet from total conditions and the outgoing invariant.
+sound = sqrt(interior .* P(end, :) ./ P(1, :));
+J = -side * P(normal, :) - 2 * sound ./ (interior - 1);
+a0sq = g * f.gas_constant * f.total_temperature;
+A = (g + 1) ./ (g - 1);
+D = J.^2 - A .* (0.5 * (g - 1) .* J.^2 - a0sq);
+assert(all(D >= 0), 'No subsonic reservoir-inlet solution');
+a = (-J + sqrt(D)) ./ A;
+speed = J + 2 * a ./ (g - 1);
+choked = speed >= a;
+a(choked) = sqrt(2 * a0sq(choked) ./ (g(choked) + 1));
+speed(choked) = a(choked);
+assert(all(speed >= 0 & a > 0), ...
+    'Reservoir cannot supply inflow against the interior pressure');
+P(2:end-1, :) = 0;
+P(normal, :) = -side * speed;
+P(end, :) = f.total_pressure * (a.^2 ./ a0sq).^(g ./ (g - 1));
+P(1, :) = g .* P(end, :) ./ a.^2;
+end
+
+function [P, g, Q] = outlet(P, g, Q, f, normal, side, c)
+% Isentropic pressure outlet; supersonic outflow is extrapolated.
+a = sqrt(g .* P(end, :) ./ P(1, :));
+un = side * P(normal, :);
+subsonic = un < a;
+rho = P(1, :) .* (f.pressure ./ P(end, :)).^(1 ./ g);
+speed = un + 2 * (a - sqrt(g * f.pressure ./ rho)) ./ (g - 1);
+back = subsonic & (speed < 0 | un < 0);
+assert(~any(back) || isfield(f, 'backflow'), ...
+    'Pressure outlet backflow requires an explicit backflow primitive state');
+P(1, subsonic) = rho(subsonic);
+P(end, subsonic) = f.pressure;
+P(normal, subsonic) = side * speed(subsonic);
+if any(back)
+    P(:, back) = repmat(f.backflow(:), 1, sum(back));
+    if c.reactive
+        g(back) = torchMixtureGamma(parameter(f, 'lambda'), c.chemistry);
     end
-elseif strcmp(kind,'pressure_outlet')
-    a=sqrt(g.*P(end,:)./P(1,:));un=side*P(normal,:);sub=un<a;
-    rho=P(1,:).*(f.pressure./P(end,:)).^(1./g);anew=sqrt(g*f.pressure./rho);v=un+2*(a-anew)./(g-1);back=sub & (v<0 | un<0);
-    assert(~any(back)||isfield(f,'backflow'),'Pressure outlet backflow requires explicit primitives');
-    P(1,sub)=rho(sub);P(end,sub)=f.pressure;P(normal,sub)=side*v(sub);
-    if any(back)
-        P(:,back)=repmat(f.backflow(:),1,sum(back));fraction=1;if isfield(f,'lambda'),fraction=f.lambda;end
-        if reactive,g(back)=(4.5-fraction)/(3.5-fraction);end
-        for k=1:size(Q,1),names={'lambda','beta'};value=1;if isfield(f,names{k}),value=f.(names{k});end;Q(k,back)=value;end
-    end
+    Q = fillFractions(Q, f, back);
+end
+end
+
+function Q = fillFractions(Q, f, mask)
+names = {'lambda', 'beta'};
+for k = 1:size(Q, 1)
+    Q(k, mask) = parameter(f, names{k});
+end
+end
+
+function value = parameter(f, name, value)
+if nargin < 3
+    value = 1;
+end
+if isfield(f, name)
+    value = f.(name);
 end
 end

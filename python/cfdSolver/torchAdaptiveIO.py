@@ -8,7 +8,10 @@ import numpy as np
 from .torchAdaptive import AdaptiveSimulation
 from .torchAdaptiveGeometry import LeafMesh, settings
 from .torchGeometry import component_names, coordinates, map_points
-from .torchSolver import physical_state
+from .torchPhysics import physical_state
+
+SOLVER_FAMILY = "3.0"
+READABLE_FAMILIES = ("2.0", SOLVER_FAMILY)
 
 
 def fields(session):
@@ -134,7 +137,7 @@ def metadata(session):
     return dict(
         format="TORCH checkpoint",
         schema_version=3,
-        solver_version="2.0",
+        solver_version=SOLVER_FAMILY,
         geometry=session.config["geometry"],
         units="SI",
         layout="leaf-level-z-y-x",
@@ -204,14 +207,15 @@ def read(handle, meta):
         meta.get(k) != v
         for k, v in dict(
             format="TORCH checkpoint",
-            solver_version="2.0",
             units="SI",
             layout="leaf-level-z-y-x",
         ).items()
-    ):
+    ) or meta.get("solver_version") not in READABLE_FAMILIES:
         raise ValueError("Unsupported adaptive checkpoint metadata")
+    from .torchSession import upgrade_config
+
     result = AdaptiveSimulation.__new__(AdaptiveSimulation)
-    result.config = c = meta["config"]
+    result.config = c = upgrade_config(meta["config"], adaptive=True)
     if (
         meta.get("geometry") != c.get("geometry")
         or "amr" not in c
@@ -219,7 +223,7 @@ def read(handle, meta):
     ):
         raise ValueError("Adaptive geometry/config mismatch")
     c["amr"] = settings(**c["amr"])
-    for key in ("counts_xyz", "lengths_xyz", "origins_xyz", "boundaries_xyz"):
+    for key in ("counts_xyz", "lengths_xyz", "origins_xyz"):
         c[key] = list(np.atleast_1d(c[key]))
     result._validate_config()
     n, d = meta["cell_count"], c["dimension"]

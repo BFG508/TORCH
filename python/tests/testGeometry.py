@@ -17,7 +17,8 @@ if __package__:
     from . import _bootstrap
 else:
     import _bootstrap
-from cfdSolver import Simulation, exact_riemann_sod
+from cfdSolver import Simulation, exact_riemann
+from cfdSolver.torchChemistry import make_chemistry
 from cfdSolver.torchBoundaries import ghost
 from cfdSolver.torchFiniteVolume import rhs
 from cfdSolver.torchGeometry import Metrics, axes, map_points
@@ -48,7 +49,7 @@ def example(dim, geometry, reactive=False):
         origins=origin,
         t_end=2e-5 if reactive else 0.025,
         reactive=reactive,
-        face_boundaries={
+        boundaries={
             "x_min": {
                 "type": "inflow",
                 "primitive": [1.0, 0.15]
@@ -210,7 +211,7 @@ class GeometryTests(unittest.TestCase):
             dict(type="pressure_outlet", pressure=90000.0),
             0,
             1,
-            False,
+            None,
         )
         anew = np.sqrt(gamma * outlet[-1] / outlet[0])
         np.testing.assert_allclose(outlet[-1], 90000.0)
@@ -230,7 +231,7 @@ class GeometryTests(unittest.TestCase):
                 dict(type="pressure_outlet", pressure=1.0),
                 0,
                 1,
-                False,
+                None,
             )[0],
             sup,
         )
@@ -241,7 +242,7 @@ class GeometryTests(unittest.TestCase):
             gas_constant=287.0,
         )
         inside = np.array([[1.2], [20.0], [101325.0]])
-        inlet, g, _ = ghost(inside, gamma, [], face, 0, -1, False)
+        inlet, g, _ = ghost(inside, gamma, [], face, 0, -1, None)
         speed = inlet[1]
         sound = np.sqrt(g * inlet[-1] / inlet[0])
         mach = speed / sound
@@ -261,7 +262,7 @@ class GeometryTests(unittest.TestCase):
         )
         # Choked reservoir limits the inflow Mach number to one.
         sonic, _, _ = ghost(
-            np.array([[1.0], [0.0], [1.0]]), gamma, [], face, 0, -1, False
+            np.array([[1.0], [0.0], [1.0]]), gamma, [], face, 0, -1, None
         )
         self.assertAlmostEqual(
             float(sonic[1, 0] / np.sqrt(1.4 * sonic[-1, 0] / sonic[0, 0])), 1.0
@@ -274,7 +275,7 @@ class GeometryTests(unittest.TestCase):
                 dict(type="pressure_outlet", pressure=101325.0),
                 0,
                 1,
-                False,
+                None,
             )
         back, _, q = ghost(
             np.array([[1.0], [-20.0], [101325.0]]),
@@ -288,7 +289,7 @@ class GeometryTests(unittest.TestCase):
             ),
             0,
             1,
-            True,
+            make_chemistry("h2_o2"),
         )
         np.testing.assert_array_equal(back[:, 0], [2.0, -30.0, 101325.0])
         self.assertEqual(q[0][0], 0.8)
@@ -320,7 +321,7 @@ class GeometryTests(unittest.TestCase):
                     t_end=0.01,
                     reactive=True,
                     lambda_init=fractions,
-                    face_boundaries=faces,
+                    boundaries=faces,
                 )
                 initial = s.integral.copy()
                 species = np.sum(s.state[0] * s.lam * s.metrics.volumes)
@@ -364,7 +365,7 @@ class GeometryTests(unittest.TestCase):
                             p,
                             [1.0] * dim,
                             t_end=0.02,
-                            face_boundaries=faces,
+                            boundaries=faces,
                             reactive=reactive,
                             lambda_init=(
                                 np.full(p.shape[1:], 0.6) if reactive else None
@@ -379,7 +380,7 @@ class GeometryTests(unittest.TestCase):
                             s.balance_residual, 0, atol=1e-13
                         )
 
-    def test_restart_all_metric_models_and_schema1_migration(self):
+    def test_restart_all_metric_models(self):
         with tempfile.TemporaryDirectory() as directory:
             file = Path(directory) / "restart.h5"
             for dim in (1, 2, 3):
@@ -410,32 +411,8 @@ class GeometryTests(unittest.TestCase):
                             np.testing.assert_array_equal(
                                 full.lam, continued.lam
                             )
-            p = np.ones((3, 12))
-            p[1] = 0
-            s = Simulation(p, [1.0], t_end=0.1)
-            s.save(file)
-            with h5py.File(file, "r+") as f:
-                meta = json.loads(bytes(f["metadata"][:]).decode())
-                meta["schema_version"] = 1
-                meta["solver_version"] = "1.1"
-                del meta["config"]["geometry"]
-                del meta["config"]["origins_xyz"]
-                del f["metadata"]
-                f["metadata"] = np.frombuffer(
-                    json.dumps(meta).encode(), dtype=np.uint8
-                )
-            old = Simulation.load(file)
-            old.run()
-            old.save(file)
-            with h5py.File(file) as f:
-                self.assertEqual(
-                    json.loads(bytes(f["metadata"][:]).decode())[
-                        "schema_version"
-                    ],
-                    2,
-                )
-            # Python-only reactive ZND preserves both composition fields
-            # in geometry sessions.
+            # ZND preserves both composition fields in geometry
+            # sessions.
             s = example(2, "annular", True)
             p = s.primitive
             s = Simulation(
@@ -510,10 +487,10 @@ class GeometryTests(unittest.TestCase):
             p,
             [1.0],
             t_end=0.08,
-            face_boundaries={"x_min": "outflow", "x_max": "outflow"},
+            boundaries={"x_min": "outflow", "x_max": "outflow"},
         )
         s.run()
-        exact = exact_riemann_sod(r, t=0.08)[0]
+        exact = exact_riemann(r, t=0.08)[0]
         self.assertLess(np.mean(abs(s.primitive[0] - exact)), 0.012)
         np.testing.assert_allclose(s.balance_residual, 0, atol=2e-13)
 
@@ -524,10 +501,10 @@ class GeometryTests(unittest.TestCase):
             dict(geometry="unknown"),
             dict(geometry="annular"),
             dict(geometry="spherical", lengths=[1.0, 4.0]),
-            dict(face_boundaries={"x_min": "periodic"}),
-            dict(face_boundaries={"bad": "wall"}),
+            dict(boundaries={"x_min": "periodic"}),
+            dict(boundaries={"bad": "wall"}),
             dict(
-                face_boundaries={
+                boundaries={
                     "x_min": {
                         "type": "inflow",
                         "primitive": [1.0, -1.0, 0.0, 1.0],
@@ -538,7 +515,7 @@ class GeometryTests(unittest.TestCase):
                 geometry="annular",
                 origins=[0.5, 0.0],
                 lengths=[1.0, 2 * np.pi],
-                face_boundaries={"x_min": "periodic", "x_max": "periodic"},
+                boundaries={"x_min": "periodic", "x_max": "periodic"},
             ),
         ):
             kwargs = opts.copy()
@@ -554,64 +531,30 @@ class GeometryTests(unittest.TestCase):
     def test_cli_metric_faces_and_restart(self):
         with tempfile.TemporaryDirectory() as directory:
             d = Path(directory)
-            face = d / "faces.json"
-            face.write_text(
-                json.dumps(
-                    {
-                        "x_min": "wall",
-                        "x_max": "wall",
-                        "y_min": "periodic",
-                        "y_max": "periodic",
-                    }
-                )
-            )
             base = [
                 sys.executable,
                 str(Path(__file__).resolve().parents[1] / "torchCli.py"),
             ]
             command = base + [
-                "--dim",
-                "2d",
-                "--geometry",
-                "annular",
-                "--origins",
-                ".5",
-                "0",
-                "--nx",
-                "8",
-                "--ny",
-                "8",
-                "--lx",
-                ".5",
-                "--ly",
-                str(2 * np.pi),
-                "--primitive",
-                "1",
-                "0",
-                "0",
-                "1",
-                "--face_boundaries",
-                str(face),
-                "--t_corte",
-                ".2",
-                "--stop_after_steps",
-                "1",
-                "--checkpoint",
-                str(d / "c.h5"),
-                "--out",
-                str(d / "a.csv"),
+                "--template", "uniform", "--geometry", "annular",
+                "--origins", ".5", "0", "--cells", "8", "8",
+                "--lengths", ".5", str(2 * np.pi), "--pressure", "1",
+                "--boundary", "x_min=wall", "--boundary", "x_max=wall",
+                "--t-end", ".2", "--stop-after-steps", "1",
+                "--checkpoint", str(d / "c.h5"),
             ]
             result = subprocess.run(command, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
+            faces = Simulation.load(d / "c.h5").config["face_boundaries"]
+            self.assertEqual(
+                [f["type"] for f in faces],
+                ["wall", "wall", "periodic", "periodic"],
+            )
             result = subprocess.run(
                 base
                 + [
-                    "--restart",
-                    str(d / "c.h5"),
-                    "--vtk",
-                    str(d / "a.vts"),
-                    "--out",
-                    str(d / "a.csv"),
+                    "--restart", str(d / "c.h5"),
+                    "--vtk", str(d / "a.vts"), "--csv", str(d / "a.csv"),
                 ],
                 capture_output=True,
                 text=True,

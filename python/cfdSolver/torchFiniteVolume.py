@@ -1,276 +1,303 @@
-"""Metric-aware MUSCL/Rusanov finite volumes with SSPRK2 and face
-boundaries.
+"""Metric-aware MUSCL finite volumes with SSPRK2 and face boundaries.
 
-Second-order primitive reconstruction on uniform logical grids;
-conservative
-species remain first order. Failed reconstruction falls back to first
-order.
+Uniform grids of every dimension and geometry use this kernel. Primitive
+reconstruction is second order on uniform logical grids, the normal flux
+is HLLC or Rusanov and conservative species are transported first order.
+A failed stage retries with constant reconstruction.
+
+Each coordinate direction is swept in blocks of about ``BLOCK_CELLS``
+cells. All work arrays of a block fit in the processor cache, and each
+thread takes one block at a time. The block size never depends on the
+number of workers, so neither do the results.
 """
 
 import numpy as np
-from .torchBoundaries import ghost, normalize_faces
+
+from .torchBoundaries import ghost
+from .torchChemistry import mixture_gamma
+from .torchExecution import Execution
+from .torchFlux import flux_function
 from .torchGeometry import Metrics
-from .torchSolver import gamma_calc, physical_state
+from .torchPhysics import (
+    conservative,
+    physical_state,
+    primitive,
+)
+
+__all__ = ["advance", "cfl_dt", "conservative", "primitive", "rhs", "ssprk2"]
+
+BLOCK_CELLS = 8192
 
 
-def primitive(state, gamma):
-    p = state.copy()
-    p[1:-1] /= state[0]
-    p[-1] = (gamma - 1) * (
-        state[-1] - 0.5 * np.sum(state[1:-1] ** 2, axis=0) / state[0]
-    )
-    return p
+def _gamma(fractions, c):
+    if not c["reactive"]:
+        return c["gamma"]
+    return mixture_gamma(fractions[0], c["chemistry"])
 
 
-def conservative(p, gamma):
-    u = p.copy()
-    u[1:-1] *= p[0]
-    u[-1] = p[-1] / (gamma - 1) + 0.5 * p[0] * np.sum(p[1:-1] ** 2, axis=0)
-    return u
-
-
-def face_states(p, gamma, fractions, c, direction):
-    dim = c["dimension"]
-    axis = dim - 1 - direction
-    pp, gg, qq = [], [], [[] for _ in fractions]
-    for side in (-1, 1):
-        pf, gf, qf = boundary_state(p, gamma, fractions, c, direction, side)
-        pp.append(np.expand_dims(pf, axis + 1))
-        gg.append(np.expand_dims(gf, axis))
-        for group, q in zip(qq, qf):
-            group.append(np.expand_dims(q, axis))
-    return (
-        np.concatenate((pp[0], p, pp[1]), axis=axis + 1),
-        np.concatenate((gg[0], gamma, gg[1]), axis=axis),
-        [
-            np.concatenate((group[0], q, group[1]), axis=axis)
-            for q, group in zip(fractions, qq)
-        ],
-    )
-
-
-def boundary_state(p, gamma, fractions, c, direction, side):
-    """Construct a boundary plane, including inlet thermodynamics."""
-    axis = c["dimension"] - 1 - direction
-    faces = c.get("face_boundaries") or normalize_faces(c)
-    face = faces[2 * direction + (side == 1)]
-    index = 0 if side == -1 else -1
-    if face["type"] == "periodic":
-        index = -1 if side == -1 else 0
-    pf = np.take(p, index, axis=axis + 1)
-    gf = np.take(gamma, index, axis=axis)
-    qf = [np.take(q, index, axis=axis) for q in fractions]
-    if face["type"] != "periodic":
-        pf, gf, qf = ghost(pf, gf, qf, face, direction, side, c["reactive"])
-    return pf, gf, qf
-
-
-def adjacent(array, axis):
-    """Views of adjacent entries without indexed copies."""
-    low = [slice(None)] * array.ndim
-    high = low.copy()
-    low[axis], high[axis] = slice(None, -1), slice(1, None)
-    return array[tuple(low)], array[tuple(high)]
-
-
-def cfl_dt(state, lam, c, metrics=None):
-    metrics = metrics or Metrics(c)
-    gamma = np.broadcast_to(
-        gamma_calc(lam) if c["reactive"] else c["gamma"], state.shape[1:]
-    )
-    p = primitive(state, gamma)
-    sound = np.sqrt(gamma * p[-1] / p[0])
-    rate = np.zeros(state.shape[1:])
-    for d, area in enumerate(metrics.areas):
-        axis = c["dimension"] - 1 - d
-        speed = abs(p[d + 1]) + sound
-        face_speed = np.empty_like(area)
-        middle = [slice(None)] * c["dimension"]
-        middle[axis] = slice(1, -1)
-        face_speed[tuple(middle)] = np.maximum(*adjacent(speed, axis))
-        for index, side in ((0, -1), (-1, 1)):
-            pf, gf, _ = boundary_state(p, gamma, [], c, d, side)
-            edge = [slice(None)] * c["dimension"]
-            edge[axis] = index
-            face_speed[tuple(edge)] = np.maximum(
-                np.take(speed, index, axis=axis),
-                abs(pf[d + 1]) + np.sqrt(gf * pf[-1] / pf[0]),
-            )
-        rate += (
-            np.maximum(*adjacent(area * face_speed, axis)) / metrics.volumes
-        )
-    return c["cfl"] / np.max(rate)
-
-
-def limited(minus, plus, name):
-    r = minus / np.where(abs(plus) < 1e-14, 1e-14, plus)
-    pos = np.maximum(r, 0.0)
-    if name == "VanLeer":
-        phi = 2 * pos / (1 + pos)
-    elif name == "Albada":
-        phi = (pos * pos + pos) / (pos * pos + 1)
-    elif name == "MINBEE":
-        phi = np.maximum(0, np.minimum(r, 1))
+def limited(a, b, name):
+    """Limited slope from backward and forward differences."""
+    if name in ("VanLeer", "Albada"):
+        product = np.maximum(a * b, 0.0)
+        total = a + b
+        if name == "VanLeer":
+            return 2 * product / (total + 1e-300)
+        return product * total / (a * a + b * b + 1e-300)
+    x, y = abs(a), abs(b)
+    if name == "MINBEE":
+        size = np.minimum(x, y)
     elif name == "Superbee":
-        phi = np.maximum(0, np.maximum(np.minimum(2 * r, 1), np.minimum(r, 2)))
+        size = np.maximum(np.minimum(2 * x, y), np.minimum(x, 2 * y))
     else:
-        phi = np.maximum(
-            0,
-            np.minimum(
-                np.minimum(2, 2 * r), np.minimum((2 + r) / 3, (1 + 2 * r) / 3)
-            ),
+        size = np.minimum(
+            2 * np.minimum(x, y),
+            np.minimum((2 * y + x) / 3, (y + 2 * x) / 3),
         )
-    return phi * plus
+    return np.where(a * b > 0, np.copysign(size, b), 0.0)
+
+
+def _blocks(shape, direction):
+    """View shape ``(slower, n, faster)`` of a direction and its block
+    slices over the transverse cells.
+    """
+    axis = len(shape) - 1 - direction
+    n = shape[axis]
+    slow = int(np.prod(shape[:axis], dtype=int))
+    fast = int(np.prod(shape[axis + 1:], dtype=int))
+    everything = slice(None)
+    if slow > 1:
+        size = max(1, BLOCK_CELLS // (n * fast))
+        blocks = [
+            (slice(a, a + size), everything, everything)
+            for a in range(0, slow, size)
+        ]
+    else:
+        size = max(1, BLOCK_CELLS // n)
+        blocks = [
+            (everything, everything, slice(a, a + size))
+            for a in range(0, fast, size)
+        ]
+    return (slow, n, fast), blocks
+
+
+def _pad(p, gamma, fractions, c, direction):
+    """Add one boundary layer on both sides of the swept axis."""
+    n = p.shape[2]
+    pp = np.empty((p.shape[0], p.shape[1], n + 2, p.shape[3]))
+    pp[:, :, 1:-1] = p
+    varying = np.ndim(gamma) > 0
+    gg = gamma
+    if varying:
+        gg = np.empty(pp.shape[1:])
+        gg[:, 1:-1] = gamma
+    qq = [np.empty(pp.shape[1:]) for _ in fractions]
+    for padded, q in zip(qq, fractions):
+        padded[:, 1:-1] = q
+    for side, target in ((-1, 0), (1, -1)):
+        face = c["face_boundaries"][2 * direction + (side == 1)]
+        periodic = face["type"] == "periodic"
+        index = -1 if (side == -1) == periodic else 0
+        plane = p[:, :, index]
+        g = gamma[:, index] if varying else gamma
+        qs = [q[:, index] for q in fractions]
+        if not periodic:
+            plane, g, qs = ghost(
+                plane, g, qs, face, direction, side, c.get("chemistry")
+            )
+        pp[:, :, target] = plane
+        if varying:
+            gg[:, target] = g
+        for padded, q in zip(qq, qs):
+            padded[:, target] = q
+    return pp, gg, qq
+
+
+def _sweep(p, gamma, fractions, area, volumes, c, direction, first_order):
+    """Rates and outward boundary flux of one block of pencils."""
+    faces = c["face_boundaries"][2 * direction: 2 * direction + 2]
+    pp, gg, qq = _pad(p, gamma, fractions, c, direction)
+    left, right = pp[:, :, :-1], pp[:, :, 1:]
+    if first_order:
+        left, right = left.copy(), right.copy()
+    else:
+        difference = right - left
+        slope = np.zeros_like(pp)
+        inner = slope[:, :, 1:-1]
+        inner[...] = limited(
+            difference[:, :, :-1], difference[:, :, 1:], c["limiter"]
+        )
+        inner *= 0.5
+        valid = (p[0] - abs(inner[0]) > 1e-12) & (
+            p[-1] - abs(inner[-1]) > 1e-12
+        )
+        if not valid.all():
+            inner *= valid
+        if faces[0]["type"] == "periodic":
+            slope[:, :, 0], slope[:, :, -1] = slope[:, :, -2], slope[:, :, 1]
+        left = left + slope[:, :, :-1]
+        right = right - slope[:, :, 1:]
+    varying = np.ndim(gg) > 0
+    gl, gr = (gg[:, :-1].copy(), gg[:, 1:].copy()) if varying else (gg, gg)
+    for face, index, a, b, ga, gb in (
+        (faces[0], 0, left, right, gl, gr),
+        (faces[1], -1, right, left, gr, gl),
+    ):
+        # A wall reflects the reconstructed interior state, so mass,
+        # energy and species fluxes vanish exactly.
+        if face["type"] == "wall":
+            a[:, :, index] = b[:, :, index]
+            a[direction + 1, :, index] *= -1
+            if varying:
+                ga[:, index] = gb[:, index]
+    flux = flux_function(c["flux"])(left, right, gl, gr, direction)
+    flux *= area
+    rate = flux[:, :, :-1] - flux[:, :, 1:]
+    rate /= volumes
+    outward = (flux[:, :, -1] - flux[:, :, 0]).sum(axis=(1, 2))
+    species = []
+    for q in qq:
+        carried = flux[0] * np.where(flux[0] >= 0, q[:, :-1], q[:, 1:])
+        species.append((carried[:, :-1] - carried[:, 1:]) / volumes)
+    return rate, species, outward
+
+
+def _face_shape(shape):
+    return shape[0], shape[1] + 1, shape[2]
 
 
 def rhs(state, fractions, c, metrics, first_order=False, execution=None):
+    """Rates of the conservative state and of ``rho*fraction``, the
+    outward boundary flux and the volume-integrated geometric source.
+    """
     dim = c["dimension"]
-    gamma = np.broadcast_to(
-        gamma_calc(fractions[0]) if c["reactive"] else c["gamma"],
-        state.shape[1:],
-    )
+    execution = execution or Execution()
+    gamma = _gamma(fractions, c)
     p = primitive(state, gamma)
     source = metrics.source(p)
-    change = source.copy()
+    if source is None:
+        change = np.zeros_like(state)
+        integrated = np.zeros(dim + 2)
+    else:
+        integrated = (
+            (source * metrics.volumes).reshape(dim + 2, -1).sum(axis=1)
+        )
+        change = source
     species = [np.zeros_like(q) for q in fractions]
     outward = np.zeros(dim + 2)
-    for d, area in enumerate(metrics.areas):
-        axis = dim - 1 - d
-        pp, gg, qq = face_states(p, gamma, fractions, c, d)
-        slope = np.zeros_like(pp)
-        middle = [slice(None)] * (dim + 1)
-        middle[axis + 1] = slice(1, -1)
-        before, after = middle.copy(), middle.copy()
-        before[axis + 1] = slice(None, -2)
-        after[axis + 1] = slice(2, None)
-        if not first_order:
-            slope[tuple(middle)] = limited(
-                pp[tuple(middle)] - pp[tuple(before)],
-                pp[tuple(after)] - pp[tuple(middle)],
-                c["limiter"],
-            )
-            invalid = np.any(
-                (pp[[0, -1]] - 0.5 * abs(slope[[0, -1]])) <= 1e-12, axis=0
-            )
-            slope *= (~invalid)[None]
-            boundaries = c.get("face_boundaries") or normalize_faces(c)
-            if boundaries[2 * d]["type"] == "periodic":
-                for target, source_index in ((0, -2), (-1, 1)):
-                    sl = [slice(None)] * (dim + 1)
-                    sl[axis + 1] = target
-                    slope[tuple(sl)] = np.take(
-                        slope, source_index, axis=axis + 1
-                    )
-        pl, pr = adjacent(pp, axis + 1)
-        sl, sr = adjacent(slope, axis + 1)
-        left, right = pl + 0.5 * sl, pr - 0.5 * sr
-        gl, gr = adjacent(gg, axis)
-        boundaries = c.get("face_boundaries") or normalize_faces(c)
-        for end, side in ((0, 0), (-1, 1)):
-            if boundaries[2 * d + side]["type"] == "wall":
-                index = [slice(None)] * (dim + 1)
-                index[axis + 1] = end
-                scalar_index = tuple(index[1:])
-                if side == 0:
-                    left[tuple(index)] = right[tuple(index)]
-                    gl[scalar_index] = gr[scalar_index]
-                    index[0] = d + 1
-                    left[tuple(index)] *= -1
-                else:
-                    right[tuple(index)] = left[tuple(index)]
-                    gr[scalar_index] = gl[scalar_index]
-                    index[0] = d + 1
-                    right[tuple(index)] *= -1
-        parallel = execution is not None and execution.workers > 1
-        if parallel:
-            from .torchFlux import rusanov_flux_grid
+    for d in range(dim):
+        shape, blocks = _blocks(state.shape[1:], d)
+        pv = p.reshape(dim + 2, *shape)
+        gv = gamma.reshape(shape) if c["reactive"] else gamma
+        qv = [q.reshape(shape) for q in fractions]
+        volumes = metrics.volumes.reshape(shape)
+        area = metrics.areas[d].reshape(_face_shape(shape))
+        change_view = change.reshape(dim + 2, *shape)
+        species_view = [q.reshape(shape) for q in species]
 
-            flux = rusanov_flux_grid(left, right, gl, gr, d, execution)
-        else:
-            ul, ur = conservative(left, gl), conservative(right, gr)
-            fl, fr = ul * left[d + 1], ur * right[d + 1]
-            fl[d + 1] += left[-1]
-            fr[d + 1] += right[-1]
-            fl[-1] += left[d + 1] * left[-1]
-            fr[-1] += right[d + 1] * right[-1]
-            speed = np.maximum(
-                abs(left[d + 1]) + np.sqrt(gl * left[-1] / left[0]),
-                abs(right[d + 1]) + np.sqrt(gr * right[-1] / right[0]),
+        def evaluate(block):
+            rate, carried, boundary = _sweep(
+                pv[(slice(None), *block)],
+                gv[block] if c["reactive"] else gv,
+                [q[block] for q in qv],
+                area[block],
+                volumes[block],
+                c,
+                d,
+                first_order,
             )
-            # Reuse dead conservative/physical-flux
-            # buffers. Keep the same
-            # arithmetic order as the Rusanov expression,
-            # without allocating
-            # several extra component-sized temporary arrays.
-            ur -= ul
-            ur *= speed[None]
-            fl += fr
-            fl -= ur
-            fl *= 0.5
-            flux = fl
-        if fractions:
-            weighted = flux * area[None]
-        else:
-            weighted = flux
-            weighted *= area[None]
-        change -= np.diff(weighted, axis=axis + 1) / metrics.volumes[None]
-        outward += (
-            (
-                np.take(weighted, -1, axis=axis + 1)
-                - np.take(weighted, 0, axis=axis + 1)
-            )
-            .reshape(dim + 2, -1)
-            .sum(axis=1)
-        )
-        for j, q in enumerate(qq):
-            ql, qr = adjacent(q, axis)
-            transport = flux[0] * np.where(flux[0] >= 0, ql, qr) * area
-            species[j] -= np.diff(transport, axis=axis) / metrics.volumes
-        # Do not retain the previous direction's work arrays while the
-        # next direction allocates its reconstruction and flux storage.
-        del pp, gg, qq, slope, pl, pr, sl, sr, left, right, gl, gr
-        if not parallel:
-            del ul, ur, fl, fr, speed
-        del flux, weighted
-    integrated_source = (
-        (source * metrics.volumes[None]).reshape(dim + 2, -1).sum(axis=1)
-    )
-    return change, species, outward, integrated_source
+            # Blocks are disjoint, so workers may write concurrently.
+            change_view[(slice(None), *block)] += rate
+            for target, value in zip(species_view, carried):
+                target[block] += value
+            return boundary
+
+        for boundary in execution.map(evaluate, blocks):
+            outward += boundary
+    return change, species, outward, integrated
 
 
-def advance(state, lam, beta, dt, c, metrics=None, execution=None):
+def cfl_dt(state, lam, c, metrics=None):
+    """Largest stable step from acoustic face speeds."""
     metrics = metrics or Metrics(c)
-    fractions = [q for q in (lam, beta) if q is not None]
-    for first_order in (False, True):
-        conserved = [state[0] * q for q in fractions]
-        k1, q1, b1, s1 = rhs(
-            state, fractions, c, metrics, first_order, execution
+    dim = c["dimension"]
+    gamma = _gamma([lam], c)
+    p = primitive(state, gamma)
+    sound = np.sqrt(gamma * p[-1] / p[0])
+    rate = np.zeros(state.shape[1:])
+    for d in range(dim):
+        shape, _ = _blocks(state.shape[1:], d)
+        pv = p.reshape(dim + 2, *shape)
+        speed = np.empty((shape[0], shape[1] + 2, shape[2]))
+        speed[:, 1:-1] = (abs(p[d + 1]) + sound).reshape(shape)
+        for side, target, index in ((-1, 0, 0), (1, -1, -1)):
+            face = c["face_boundaries"][2 * d + (side == 1)]
+            if face["type"] == "periodic":
+                speed[:, target] = speed[:, -2 if side == -1 else 1]
+                continue
+            g = gamma.reshape(shape)[:, index] if c["reactive"] else gamma
+            pf, gf, _ = ghost(
+                pv[:, :, index], g, [], face, d, side, c.get("chemistry")
+            )
+            speed[:, target] = abs(pf[d + 1]) + np.sqrt(gf * pf[-1] / pf[0])
+        weighted = np.maximum(speed[:, :-1], speed[:, 1:])
+        weighted *= metrics.areas[d].reshape(_face_shape(shape))
+        rate += np.maximum(weighted[:, :-1], weighted[:, 1:]).reshape(
+            rate.shape
         )
-        stage = state + dt * k1
+    return c["cfl"] / np.max(rate / metrics.volumes)
+
+
+def _bounded(q):
+    return np.isfinite(q).all() and q.min() >= -1e-12 and q.max() <= 1 + 1e-12
+
+
+def ssprk2(rates, state, fractions, dt):
+    """SSPRK2 step with a first-order fallback on lost positivity.
+
+    ``rates(state, fractions, first_order)`` returns the same values as
+    :func:`rhs`. Uniform and adaptive grids share this integrator.
+    """
+    conserved = [state[0] * q for q in fractions]
+    for first_order in (False, True):
+        k1, q1, b1, s1 = rates(state, fractions, first_order)
+        k1 *= dt
+        k1 += state
+        stage = k1
         if not physical_state(stage):
             continue
         stage_q = [(q + dt * k) / stage[0] for q, k in zip(conserved, q1)]
-        if any(np.any((q < -1e-12) | (q > 1 + 1e-12)) for q in stage_q):
+        if not all(_bounded(q) for q in stage_q):
             continue
         stage_q = [np.clip(q, 0, 1) for q in stage_q]
-        k2, q2, b2, s2 = rhs(
-            stage, stage_q, c, metrics, first_order, execution
-        )
-        result = 0.5 * (state + stage + dt * k2)
+        k2, q2, b2, s2 = rates(stage, stage_q, first_order)
+        k2 *= dt
+        k2 += stage
+        k2 += state
+        k2 *= 0.5
+        result = k2
         if not physical_state(result):
             continue
         final_q = [
-            (0.5 * (q + stage[0] * f + dt * k)) / result[0]
+            0.5 * (q + stage[0] * f + dt * k) / result[0]
             for q, f, k in zip(conserved, stage_q, q2)
         ]
-        if any(np.any((q < -1e-12) | (q > 1 + 1e-12)) for q in final_q):
+        if not all(_bounded(q) for q in final_q):
             continue
-        final_q = [np.clip(q, 0, 1) for q in final_q]
         return (
             result,
-            final_q[0] if final_q else None,
-            final_q[1] if len(final_q) > 1 else None,
+            [np.clip(q, 0, 1) for q in final_q],
             0.5 * dt * (b1 + b2),
             0.5 * dt * (s1 + s2),
         )
-    raise RuntimeError("Metric/face update lost positivity; reduce CFL")
+    raise RuntimeError("Finite-volume update lost positivity; reduce CFL")
+
+
+def advance(state, fractions, dt, c, metrics=None, execution=None):
+    """Advance the hydrodynamics of a uniform grid by ``dt``."""
+    metrics = metrics or Metrics(c)
+    return ssprk2(
+        lambda u, q, first: rhs(u, q, c, metrics, first, execution),
+        state,
+        fractions,
+        dt,
+    )

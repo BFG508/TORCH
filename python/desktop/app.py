@@ -1,5 +1,11 @@
-"""Tk desktop for 2D/3D simulations and disk playback."""
+"""TORCH desktop: one native Tk window for 1D, 2D and 3D simulations.
 
+Configure a preset or template, run and pause on a worker thread,
+inspect fields, slices and exact Riemann references, record frames to
+disk, replay them and export data, figures, restarts and case files.
+"""
+
+import json
 from pathlib import Path
 from queue import Empty
 import tkinter as tk
@@ -13,25 +19,29 @@ from matplotlib.backends.backend_tkagg import (
 from matplotlib.figure import Figure
 
 from cfdSolver import Simulation
+from cfdSolver.torchAdaptiveGeometry import settings
+from cfdSolver.torchBoundaries import face_keys
+from cfdSolver.torchChemistry import mixture_names
 from cfdSolver.torchGeometry import coordinates
-from cfdSolver.torchSolver3D import LIMITERS
+from cfdSolver.torchIO import export_session
+from cfdSolver.torchPhysics import FLUXES, LIMITERS
+from cfdSolver.torchPlot import riemann_curve
+from cfdSolver.torchPresets import TEMPLATES, get_preset, preset_names
+from cfdSolver.torchView import draw_session, fields, slice_count
 
 from .controller import SessionRunner
 from .lifecycle import owned_resources, release
-from .export import export_session
 from .model import (
+    case_from_spec,
     config_spec,
     create_session,
     defaults,
     face_defaults,
-    face_keys,
     history_frames,
     new_prefix,
+    preset_defaults,
     presets,
 )
-from .view import draw_session, fields
-from .adaptive import slice_count
-from cfdSolver.torchAdaptiveGeometry import settings
 
 BOUNDARY_NAMES = {
     "Outflow": "outflow",
@@ -42,15 +52,22 @@ BOUNDARY_NAMES = {
     "Reservoir inlet": "stagnation_inlet",
 }
 
+PAPER, INK, MUTED = "#f6f4f1", "#2a2320", "#8d857e"
+LINE, ACCENT = "#d9d3cc", "#b3330f"
+
 
 class SimulationApp(tk.Tk):
     """Keep UI work on Tk and mutable state on one worker."""
 
     def __init__(self, dimension=2):
         super().__init__()
-        self.title("TORCH | 2D / 3D Simulation Desktop")
+        self.title("TORCH | Simulation Desktop")
         self.geometry("1420x920")
         self.minsize(1100, 760)
+        self.icon = tk.PhotoImage(
+            master=self, file=Path(__file__).with_name("icon.png")
+        )
+        self.iconphoto(True, self.icon)
         self.runner = SessionRunner()
         self.session = None
         self.displayed = None
@@ -64,6 +81,7 @@ class SimulationApp(tk.Tk):
         self.poll_job = None
         self.closing = False
         self.closed = False
+        self.riemann_preset = None
         self.adjusting = False
         self.config_controls = []
         self.vars = {}
@@ -75,10 +93,53 @@ class SimulationApp(tk.Tk):
         self.status = tk.StringVar(value="Configure a simulation, then Run.")
         self.audit = tk.StringVar(value="No results yet")
         self.view_time = tk.StringVar(value="No recorded frames")
+        self._style()
         self._widgets()
         self._apply_spec(defaults(dimension))
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.poll_job = self.after(40, self._poll)
+
+    def _style(self):
+        """Flat look on Linux; other systems keep their native theme."""
+        style = ttk.Style(self)
+        if self.tk.call("tk", "windowingsystem") == "x11":
+            style.theme_use("clam")
+            style.configure(
+                ".",
+                background=PAPER,
+                foreground=INK,
+                bordercolor=LINE,
+                lightcolor=PAPER,
+                darkcolor=PAPER,
+                troughcolor=LINE,
+            )
+            style.configure("TButton", padding=6, background="white")
+            style.map(
+                "TButton",
+                background=[("disabled", PAPER), ("active", LINE)],
+            )
+            style.map(
+                "TNotebook.Tab",
+                background=[("selected", PAPER), ("!selected", LINE)],
+            )
+            style.map(
+                "TCombobox",
+                fieldbackground=[("disabled", PAPER), ("readonly", "white")],
+                foreground=[("disabled", MUTED)],
+            )
+            style.map("TEntry", fieldbackground=[("disabled", PAPER)])
+            style.map("TCheckbutton", background=[("disabled", PAPER)])
+        style.configure("Run.TButton", foreground=ACCENT)
+        background = style.lookup("TFrame", "background")
+        if background:
+            self.configure(background=background)
+            for option, value in (
+                ("background", background),
+                ("troughColor", LINE),
+                ("highlightThickness", 0),
+                ("borderWidth", 0),
+            ):
+                self.option_add(f"*Scale.{option}", value)
 
     def _entry(
         self,
@@ -126,7 +187,9 @@ class SimulationApp(tk.Tk):
         ):
             self.tabs.add(tab, text=name)
             tab.columnconfigure(1, weight=1)
-        self._entry(setup, 0, "dimension", "Dimensions", "2D", ("2D", "3D"))
+        self._entry(
+            setup, 0, "dimension", "Dimensions", "2D", ("1D", "2D", "3D")
+        )
         self._entry(
             setup,
             1,
@@ -150,6 +213,7 @@ class SimulationApp(tk.Tk):
         self._entry(setup, 4, "cfl", "CFL", 0.4)
         self._entry(setup, 5, "gamma", "Inert gamma", 1.4)
         self._entry(setup, 6, "limiter", "Limiter", "VanLeer", LIMITERS)
+        self._entry(setup, 7, "flux", "Riemann flux", "hllc", FLUXES)
         self.reactive = tk.BooleanVar(value=False)
         check = ttk.Checkbutton(
             setup,
@@ -157,11 +221,11 @@ class SimulationApp(tk.Tk):
             variable=self.reactive,
             command=self._states,
         )
-        check.grid(row=7, column=0, columnspan=2, sticky="w", padx=7, pady=5)
+        check.grid(row=18, column=0, columnspan=2, sticky="w", padx=7, pady=5)
         self.config_controls.append(check)
         self._entry(
             setup,
-            8,
+            19,
             "kinetic_model",
             "Chemistry",
             "arrhenius",
@@ -170,9 +234,15 @@ class SimulationApp(tk.Tk):
         self.entries["kinetic_model"].bind(
             "<<ComboboxSelected>>", lambda event: self._states()
         )
+        self._entry(
+            setup, 20, "mixture", "Mixture", "h2_o2", mixture_names()
+        )
+        self.entries["mixture"].bind(
+            "<<ComboboxSelected>>", lambda event: self.chemistry.clear()
+        )
         for row, key, label, value in (
-            (9, "fraction", "Initial unburned fraction", 1.0),
-            (10, "beta", "Initial induction fraction", 1.0),
+            (21, "fraction", "Initial unburned fraction", 1.0),
+            (22, "beta", "Initial induction fraction", 1.0),
             (12, "density", "Density [kg/m³]", 1.0),
             (13, "u", "Local velocity 1 [m/s]", 0.0),
             (14, "v", "Local velocity 2 [m/s]", 0.0),
@@ -183,7 +253,7 @@ class SimulationApp(tk.Tk):
             self._entry(setup, row, key, label, value)
         ttk.Label(
             setup,
-            text="Uniform / geometric initial data",
+            text="Template initial data",
             font=("", 10, "bold"),
         ).grid(row=11, column=0, columnspan=2, pady=(12, 5))
         ttk.Label(
@@ -268,6 +338,7 @@ class SimulationApp(tk.Tk):
             (5, "Save current restart", self.save_dialog),
             (6, "Export displayed data", self.export_dialog),
             (7, "Export displayed figure", self.figure_dialog),
+            (9, "Save case file", self.case_dialog),
         ):
             button = ttk.Button(files, text=name, command=command)
             button.grid(
@@ -282,12 +353,15 @@ class SimulationApp(tk.Tk):
                 "an earlier frame. Resume always continues the latest state."
             ),
             wraplength=350,
-        ).grid(row=8, column=0, columnspan=2, padx=8, pady=15)
+        ).grid(row=10, column=0, columnspan=2, padx=8, pady=15)
         actions = ttk.Frame(left)
         actions.grid(row=1, column=0, sticky="ew", pady=10)
         actions.columnconfigure((0, 1, 2), weight=1)
         self.run_button = ttk.Button(
-            actions, text="Run / resume", command=self.run
+            actions,
+            text="Run / resume",
+            command=self.run,
+            style="Run.TButton",
         )
         self.run_button.grid(row=0, column=0, sticky="ew", padx=2)
         self.pause_button = ttk.Button(
@@ -352,7 +426,10 @@ class SimulationApp(tk.Tk):
         self.canvas.get_tk_widget().grid(row=1, column=0, sticky="nsew")
         toolbar = ttk.Frame(right)
         toolbar.grid(row=2, column=0, sticky="ew")
-        NavigationToolbar2Tk(self.canvas, toolbar)
+        navigation = NavigationToolbar2Tk(self.canvas, toolbar)
+        for widget in (navigation, *navigation.winfo_children()):
+            if widget.winfo_class() != "Frame" or widget is navigation:
+                widget.configure(background=self.cget("background"))
         timeline = ttk.Frame(right)
         timeline.grid(row=3, column=0, sticky="ew")
         timeline.columnconfigure(2, weight=1)
@@ -438,16 +515,24 @@ class SimulationApp(tk.Tk):
         )
         self.backflow_check.grid(row=12, column=0, columnspan=2, pady=7)
         self.config_controls.append(self.backflow_check)
+        self.one_way = tk.BooleanVar(value=False)
+        self.one_way_check = ttk.Checkbutton(
+            frame,
+            text="One-way reservoir (closes against higher pressure)",
+            variable=self.one_way,
+        )
+        self.one_way_check.grid(row=13, column=0, columnspan=2, pady=7)
+        self.config_controls.append(self.one_way_check)
         self.apply_face_button = ttk.Button(
             frame,
             text="Apply face condition",
             command=self.apply_face,
         )
-        self.apply_face_button.grid(row=13, column=0, columnspan=2, pady=7)
+        self.apply_face_button.grid(row=14, column=0, columnspan=2, pady=7)
         self.config_controls.append(self.apply_face_button)
         self.face_note = tk.StringVar()
         ttk.Label(frame, textvariable=self.face_note, wraplength=350).grid(
-            row=14,
+            row=15,
             column=0,
             columnspan=2,
             padx=8,
@@ -464,7 +549,9 @@ class SimulationApp(tk.Tk):
             "cfl",
             "gamma",
             "limiter",
+            "flux",
             "kinetic_model",
+            "mixture",
             "density",
             "pressure",
             "rotation",
@@ -473,6 +560,7 @@ class SimulationApp(tk.Tk):
         ):
             self.vars[key].set(str(spec[key]))
         self.reactive.set(spec["reactive"])
+        self.chemistry = dict(spec["chemistry"])  # parameters of a custom gas
         self.adaptive.set(spec.get("adaptive", False))
         self.vars["workers"].set(str(spec.get("workers", 1)))
         for key, value in settings(**spec.get("amr", {})).items():
@@ -524,7 +612,7 @@ class SimulationApp(tk.Tk):
             for side, key in zip(("minimum", "maximum"), pair)
         }
         self.entries["preset"].configure(
-            values=presets(max(2, spec["dimension"]), spec["geometry"]),
+            values=presets(spec["dimension"], spec["geometry"]),
         )
         self.face_combo.configure(values=list(self.face_key_map))
         self.face_var.set(next(iter(self.face_key_map)))
@@ -543,22 +631,33 @@ class SimulationApp(tk.Tk):
             return
         name = self.vars["preset"].get()
         self.face_edits = {}
-        if name in ("2d_rde_chamber", "3d_ignition"):
-            self.reactive.set(True)
-            self.vars["t_end"].set("1e-5")
-        else:
-            self.reactive.set(False)
-            self.vars["t_end"].set(
-                ".05" if self.vars["geometry"].get() == "cartesian" else "1e-4"
-            )
+        values = preset_defaults(name)
+        self.chemistry.clear()
+        self.reactive.set(values.pop("reactive"))
+        for key in ("t_end", "cfl", "limiter", "gamma", "mixture"):
+            if key in values:
+                self.vars[key].set(str(values[key]))
+        for key, axis_values in (
+            ("n", values.get("counts")),
+            ("l", values.get("lengths")),
+            ("o", values.get("origins")),
+        ):
+            for d, value in enumerate(axis_values or []):
+                self.vars[key + "xyz"[d]].set(str(value))
         self._states()
         self._show_face()
 
     def specification(self):
         dim = int(self.vars["dimension"].get()[0])
-        result = defaults(max(2, dim), self.vars["geometry"].get())
-        result["dimension"] = dim
-        for key in ("geometry", "preset", "limiter", "kinetic_model"):
+        result = defaults(dim, self.vars["geometry"].get())
+        for key in (
+            "geometry",
+            "preset",
+            "limiter",
+            "flux",
+            "kinetic_model",
+            "mixture",
+        ):
             result[key] = self.vars[key].get()
         for key in (
             "t_end",
@@ -580,6 +679,8 @@ class SimulationApp(tk.Tk):
         ]
         result["velocities"] = [float(self.vars[a].get()) for a in "uvw"[:dim]]
         result["reactive"] = self.reactive.get()
+        if self.chemistry:
+            result["chemistry"] = self.chemistry
         result["workers"] = int(self.vars["workers"].get())
         result["adaptive"] = self.adaptive.get()
         result["amr"] = {
@@ -631,6 +732,7 @@ class SimulationApp(tk.Tk):
             if face["type"] == "pressure_outlet":
                 self.vars["face_pressure"].set(str(face["pressure"]))
             self.backflow.set("backflow" in face)
+            self.one_way.set(face.get("one_way", False))
             self._face_type()
         except (ValueError, KeyError):
             self.face_note.set(
@@ -648,7 +750,9 @@ class SimulationApp(tk.Tk):
         if primitive or kind == "pressure_outlet":
             active.add("face_pressure")
         if kind == "stagnation_inlet":
-            active.update(["face_p0", "face_t0", "face_r"])
+            active.update(["face_p0", "face_t0"])
+            if not self.reactive.get():  # a mixture sets its own constant
+                active.add("face_r")
         if kind in ("inflow", "stagnation_inlet", "pressure_outlet"):
             if self.reactive.get():
                 active.add("face_lambda")
@@ -670,6 +774,13 @@ class SimulationApp(tk.Tk):
             state=(
                 "normal"
                 if kind == "pressure_outlet" and not locked
+                else "disabled"
+            ),
+        )
+        self.one_way_check.configure(
+            state=(
+                "normal"
+                if kind == "stagnation_inlet" and not locked
                 else "disabled"
             ),
         )
@@ -700,7 +811,10 @@ class SimulationApp(tk.Tk):
                     ("total_temperature", "face_t0"),
                     ("gas_constant", "face_r"),
                 ):
-                    face[target] = float(self.vars[source].get())
+                    if target != "gas_constant" or not self.reactive.get():
+                        face[target] = float(self.vars[source].get())
+                if self.one_way.get():
+                    face["one_way"] = True
             if kind in ("inflow", "pressure_outlet", "stagnation_inlet"):
                 face["lambda"] = float(self.vars["face_lambda"].get())
                 face["beta"] = float(self.vars["face_beta"].get())
@@ -744,28 +858,26 @@ class SimulationApp(tk.Tk):
             else 2
         )
         if not locked:
-            for key in ("nz", "lz", "oz", "w"):
-                self.entries[key].configure(
-                    state="normal" if dim == 3 else "disabled"
-                )
-            uniform = self.vars["preset"].get() in (
-                "Uniform",
-                "Radial blast",
-                "Rotating equilibrium",
-            )
+            for axis, velocity, needed in (("y", "v", 2), ("z", "w", 3)):
+                for key in ("n" + axis, "l" + axis, "o" + axis, velocity):
+                    self.entries[key].configure(
+                        state="normal" if dim >= needed else "disabled"
+                    )
+            uniform = self.vars["preset"].get() in TEMPLATES
             for key in ("density", "pressure", "u", "v", "w", "rotation"):
                 self.entries[key].configure(
                     state="normal" if uniform else "disabled"
                 )
-            rotation = self.vars["preset"].get() == "Rotating equilibrium"
+            rotation = self.vars["preset"].get() == "rotating_equilibrium"
             self.entries["rotation"].configure(
                 state="normal" if rotation else "disabled"
             )
             if rotation:
                 for key in "uvw":
                     self.entries[key].configure(state="disabled")
-            if dim != 3:
-                self.entries["w"].configure(state="disabled")
+            for velocity, needed in (("v", 2), ("w", 3)):
+                if dim < needed:
+                    self.entries[velocity].configure(state="disabled")
             reactive = self.reactive.get()
             self.entries["gamma"].configure(
                 state="disabled" if reactive else "normal"
@@ -774,6 +886,9 @@ class SimulationApp(tk.Tk):
                 state="normal" if reactive else "disabled"
             )
             self.entries["kinetic_model"].configure(
+                state="readonly" if reactive else "disabled"
+            )
+            self.entries["mixture"].configure(
                 state="readonly" if reactive else "disabled"
             )
             self.entries["beta"].configure(
@@ -812,6 +927,9 @@ class SimulationApp(tk.Tk):
                 else "disabled"
             ),
         )
+        self.file_button_9.configure(
+            state="disabled" if locked else "normal"
+        )
         for row in (6, 7):
             getattr(self, "file_button_" + str(row)).configure(
                 state=(
@@ -836,8 +954,19 @@ class SimulationApp(tk.Tk):
             if interval < 1:
                 raise ValueError("Record every N steps must be positive")
             if self.session is None:
-                candidate = create_session(self.specification())
+                spec = self.specification()
+                candidate = create_session(spec)
                 prefix = new_prefix(self.vars["folder"].get())
+                preset = spec["preset"]
+                self.riemann_preset = (
+                    preset
+                    if preset in preset_names(1)
+                    and get_preset(preset).get("riemann")
+                    and not spec["reactive"]
+                    and not spec.get("adaptive")
+                    and spec["geometry"] == "cartesian"
+                    else None
+                )
             else:
                 candidate = self.session
                 target = float(self.vars["t_end"].get())
@@ -1000,6 +1129,7 @@ class SimulationApp(tk.Tk):
                 normal,
                 self.slice_var.get(),
                 self.mode_var.get(),
+                self._reference(),
             )
             self.canvas.draw_idle()
         except (ValueError, IndexError) as exc:
@@ -1065,8 +1195,7 @@ class SimulationApp(tk.Tk):
         self.frame_scale.configure(to=0)
         self.frame_var.set(0)
         self.adjusting = False
-        if self.vars["dimension"].get() == "1D":
-            self._apply_spec(defaults(2))
+        self.riemann_preset = None
         self._states()
         self.status.set("Configure a new simulation, then Run.")
         self.audit.set("No results yet")
@@ -1228,3 +1357,40 @@ class SimulationApp(tk.Tk):
             if self.poll_job is not None:
                 self.after_cancel(self.poll_job)
             self.destroy()
+
+    def _reference(self):
+        """Exact Riemann curve for a displayed 1D Riemann preset."""
+        session = self.displayed
+        if (
+            self.riemann_preset is None
+            or session is None
+            or session.config["dimension"] != 1
+            or hasattr(session, "mesh")
+        ):
+            return None
+        c = session.config
+        points = np.linspace(
+            c["origins_xyz"][0],
+            c["origins_xyz"][0] + c["lengths_xyz"][0],
+            800,
+        )
+        return riemann_curve(
+            session, self.riemann_preset, points, self.field_var.get()
+        )
+
+    def case_dialog(self):
+        """Save the current setup as a portable case file."""
+        try:
+            case = case_from_spec(self.specification())
+        except (ValueError, KeyError) as exc:
+            self._error(exc)
+            return
+        path = filedialog.asksaveasfilename(
+            parent=self,
+            title="Save case file",
+            defaultextension=".json",
+            filetypes=(("TORCH case", "*.json"),),
+        )
+        if path:
+            Path(path).write_text(json.dumps(case, indent=2))
+            self.status.set(f"Saved case {path}")

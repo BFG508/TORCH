@@ -1,0 +1,387 @@
+{
+  "format": "TORCH presets",
+  "version": 1,
+  "units": "SI",
+  "notes": [
+    "Every implementation builds initial primitives [rho, u_1..u_d, p] from this file.",
+    "Cell centers are origin + (i + 0.5) * length / cells along each logical axis.",
+    "A cell takes the background state, then each region in order overrides the listed fields.",
+    "halfspace: coordinate[axis] <= below. sphere: Euclidean distance to center <= radius.",
+    "box: min[k] <= coordinate[k] < max[k] on every axis; null bounds are unbounded.",
+    "boundaries overrides geometry defaults per face; omitted faces are outflow on Cartesian grids.",
+    "Reactive presets name a mixture from mixtures.json. A state may give its reactant mass fraction (1 by default); the ZND induction fraction starts at 1.",
+    "Presets with the ideal mixture are dimensionless: T = p/rho and the unit length is its half-reaction length."
+  ],
+  "presets": [
+    {
+      "id": "sod_standard",
+      "title": "Sod shock tube",
+      "description": "Inert Sod shock tube.",
+      "dimension": 1,
+      "cells": [100],
+      "lengths": [1.0],
+      "t_end": 0.2,
+      "cfl": 0.4,
+      "limiter": "VanLeer",
+      "gamma": 1.4,
+      "reactive": false,
+      "riemann": true,
+      "boundaries": {},
+      "background": {"density": 0.125, "velocity": [0.0], "pressure": 0.1},
+      "regions": [
+        {"shape": "halfspace", "axis": 0, "below": 0.5,
+         "state": {"density": 1.0, "velocity": [0.0], "pressure": 1.0}}
+      ]
+    },
+    {
+      "id": "rarefaction_wave",
+      "title": "Double rarefaction",
+      "description": "Symmetric two-rarefaction expansion (Toro test 2).",
+      "dimension": 1,
+      "cells": [100],
+      "lengths": [1.0],
+      "t_end": 0.15,
+      "cfl": 0.4,
+      "limiter": "Albada",
+      "gamma": 1.4,
+      "reactive": false,
+      "riemann": true,
+      "boundaries": {},
+      "background": {"density": 1.0, "velocity": [2.0], "pressure": 0.4},
+      "regions": [
+        {"shape": "halfspace", "axis": 0, "below": 0.5,
+         "state": {"velocity": [-2.0]}}
+      ]
+    },
+    {
+      "id": "strong_shock",
+      "title": "Strong shock",
+      "description": "High pressure-ratio shock (Toro test 3).",
+      "dimension": 1,
+      "cells": [150],
+      "lengths": [1.0],
+      "t_end": 0.015,
+      "cfl": 0.4,
+      "limiter": "VanLeer",
+      "gamma": 1.4,
+      "reactive": false,
+      "riemann": true,
+      "boundaries": {},
+      "background": {"density": 1.0, "velocity": [0.0], "pressure": 0.01},
+      "regions": [
+        {"shape": "halfspace", "axis": 0, "below": 0.5,
+         "state": {"pressure": 1000.0}}
+      ]
+    },
+    {
+      "id": "toro_test4",
+      "title": "Slow shock and contact",
+      "description": "Left-moving shock, contact and right shock (Toro test 4 variant).",
+      "dimension": 1,
+      "cells": [100],
+      "lengths": [1.0],
+      "t_end": 0.035,
+      "cfl": 0.4,
+      "limiter": "VanLeer",
+      "gamma": 1.4,
+      "reactive": false,
+      "riemann": true,
+      "boundaries": {},
+      "background": {"density": 1.0, "velocity": [0.0], "pressure": 100.0},
+      "regions": [
+        {"shape": "halfspace", "axis": 0, "below": 0.5,
+         "state": {"pressure": 0.01}}
+      ]
+    },
+    {
+      "id": "reactive_ignition_1d",
+      "title": "Reactive ignition tube",
+      "description": "Hot high-pressure gas ignites H2/O2; the reaction zone is not resolved.",
+      "dimension": 1,
+      "cells": [100],
+      "lengths": [1.0],
+      "t_end": 0.01,
+      "cfl": 0.4,
+      "limiter": "VanLeer",
+      "gamma": 1.4,
+      "reactive": true,
+      "mixture": "h2_o2",
+      "riemann": false,
+      "boundaries": {},
+      "background": {"density": 0.0491, "velocity": [0.0], "pressure": 10132.5},
+      "regions": [
+        {"shape": "halfspace", "axis": 0, "below": 0.5,
+         "state": {"density": 1.0, "pressure": 5066250.0}}
+      ]
+    },
+    {
+      "id": "detonation_tube_1d",
+      "title": "Detonation tube",
+      "description": "Dimensionless direct initiation that approaches the ideal speed 6.81.",
+      "dimension": 1,
+      "cells": [600],
+      "lengths": [60.0],
+      "t_end": 8.5,
+      "cfl": 0.4,
+      "limiter": "VanLeer",
+      "gamma": 1.2,
+      "reactive": true,
+      "mixture": "ideal",
+      "riemann": false,
+      "boundaries": {"x_min": "wall"},
+      "background": {"density": 1.0, "velocity": [0.0], "pressure": 1.0},
+      "regions": [
+        {"shape": "halfspace", "axis": 0, "below": 5.0,
+         "state": {"density": 2.0, "pressure": 50.0}}
+      ]
+    },
+    {
+      "id": "explosion_2d",
+      "title": "Cylindrical explosion",
+      "description": "Circular high-pressure core expanding into a box.",
+      "dimension": 2,
+      "cells": [60, 60],
+      "lengths": [1.0, 1.0],
+      "t_end": 0.25,
+      "cfl": 0.4,
+      "limiter": "VanLeer",
+      "gamma": 1.4,
+      "reactive": false,
+      "riemann": false,
+      "boundaries": {},
+      "background": {"density": 0.125, "velocity": [0.0, 0.0], "pressure": 0.1},
+      "regions": [
+        {"shape": "sphere", "center": [0.5, 0.5], "radius": 0.2,
+         "state": {"density": 1.0, "pressure": 1.0}}
+      ]
+    },
+    {
+      "id": "implosion_2d",
+      "title": "Cylindrical implosion",
+      "description": "Low-pressure core inside a reflective box.",
+      "dimension": 2,
+      "cells": [60, 60],
+      "lengths": [1.0, 1.0],
+      "t_end": 0.35,
+      "cfl": 0.4,
+      "limiter": "VanLeer",
+      "gamma": 1.4,
+      "reactive": false,
+      "riemann": false,
+      "boundaries": {"x_min": "wall", "x_max": "wall", "y_min": "wall", "y_max": "wall"},
+      "background": {"density": 1.0, "velocity": [0.0, 0.0], "pressure": 1.0},
+      "regions": [
+        {"shape": "sphere", "center": [0.5, 0.5], "radius": 0.2,
+         "state": {"density": 0.125, "pressure": 0.14}}
+      ]
+    },
+    {
+      "id": "riemann_quadrant_2d",
+      "title": "Four-quadrant Riemann problem",
+      "description": "Four-quadrant interaction similar to Lax-Liu configuration 3.",
+      "dimension": 2,
+      "cells": [60, 60],
+      "lengths": [1.0, 1.0],
+      "t_end": 0.25,
+      "cfl": 0.4,
+      "limiter": "VanLeer",
+      "gamma": 1.4,
+      "reactive": false,
+      "riemann": false,
+      "boundaries": {},
+      "background": {"density": 1.0, "velocity": [0.0, 0.7276], "pressure": 1.0},
+      "regions": [
+        {"shape": "box", "min": [0.5, 0.5], "max": [null, null],
+         "state": {"density": 0.5313, "velocity": [0.0, 0.0], "pressure": 0.4}},
+        {"shape": "box", "min": [null, 0.5], "max": [0.5, null],
+         "state": {"density": 1.0, "velocity": [0.7276, 0.0], "pressure": 1.0}},
+        {"shape": "box", "min": [null, null], "max": [0.5, 0.5],
+         "state": {"density": 0.8, "velocity": [0.0, 0.0], "pressure": 1.0}}
+      ]
+    },
+    {
+      "id": "shock_tube_2d",
+      "title": "Planar shock tube",
+      "description": "Sod tube along x between reflective y walls.",
+      "dimension": 2,
+      "cells": [60, 60],
+      "lengths": [1.0, 1.0],
+      "t_end": 0.2,
+      "cfl": 0.4,
+      "limiter": "VanLeer",
+      "gamma": 1.4,
+      "reactive": false,
+      "riemann": false,
+      "boundaries": {"y_min": "wall", "y_max": "wall"},
+      "background": {"density": 0.125, "velocity": [0.0, 0.0], "pressure": 0.1},
+      "regions": [
+        {"shape": "halfspace", "axis": 0, "below": 0.5,
+         "state": {"density": 1.0, "pressure": 1.0}}
+      ]
+    },
+    {
+      "id": "rde_chamber_2d",
+      "title": "Unwrapped rotating detonation",
+      "description": "Dimensionless detonation in a periodic channel fed by a one-way reservoir. It goes around about three times and then dies out.",
+      "dimension": 2,
+      "cells": [125, 50],
+      "lengths": [100.0, 40.0],
+      "t_end": 40.0,
+      "cfl": 0.4,
+      "limiter": "VanLeer",
+      "gamma": 1.2,
+      "reactive": true,
+      "mixture": "ideal",
+      "riemann": false,
+      "boundaries": {"x_min": "periodic", "x_max": "periodic",
+        "y_min": {"type": "stagnation_inlet", "total_pressure": 5.0, "total_temperature": 1.0, "one_way": true},
+        "y_max": "outflow"},
+      "background": {"density": 0.2, "velocity": [0.0, 0.0], "pressure": 1.0, "reactant": 0.0},
+      "regions": [
+        {"shape": "halfspace", "axis": 1, "below": 12.0,
+         "state": {"density": 1.0, "reactant": 1.0}},
+        {"shape": "box", "min": [null, null], "max": [6.0, 12.0],
+         "state": {"density": 3.0, "velocity": [5.0, 0.0], "pressure": 40.0}}
+      ]
+    },
+    {
+      "id": "detonation_channel_2d",
+      "title": "Detonation in a channel",
+      "description": "Dimensionless curved detonation from a hot spot that turns planar between walls.",
+      "dimension": 2,
+      "cells": [160, 80],
+      "lengths": [40.0, 20.0],
+      "t_end": 5.0,
+      "cfl": 0.4,
+      "limiter": "VanLeer",
+      "gamma": 1.2,
+      "reactive": true,
+      "mixture": "ideal",
+      "riemann": false,
+      "boundaries": {"x_min": "wall", "y_min": "wall", "y_max": "wall"},
+      "background": {"density": 1.0, "velocity": [0.0, 0.0], "pressure": 1.0},
+      "regions": [
+        {"shape": "sphere", "center": [0.0, 10.0], "radius": 5.0,
+         "state": {"density": 2.0, "pressure": 40.0}}
+      ]
+    },
+    {
+      "id": "sod_x_3d",
+      "title": "Sod tube along x",
+      "description": "Sod shock tube aligned with x.",
+      "dimension": 3,
+      "cells": [24, 24, 24],
+      "lengths": [1.0, 1.0, 1.0],
+      "t_end": 0.05,
+      "cfl": 0.4,
+      "limiter": "VanLeer",
+      "gamma": 1.4,
+      "reactive": false,
+      "riemann": false,
+      "boundaries": {},
+      "background": {"density": 0.125, "velocity": [0.0, 0.0, 0.0], "pressure": 0.1},
+      "regions": [
+        {"shape": "halfspace", "axis": 0, "below": 0.5,
+         "state": {"density": 1.0, "pressure": 1.0}}
+      ]
+    },
+    {
+      "id": "sod_y_3d",
+      "title": "Sod tube along y",
+      "description": "Sod shock tube aligned with y.",
+      "dimension": 3,
+      "cells": [24, 24, 24],
+      "lengths": [1.0, 1.0, 1.0],
+      "t_end": 0.05,
+      "cfl": 0.4,
+      "limiter": "VanLeer",
+      "gamma": 1.4,
+      "reactive": false,
+      "riemann": false,
+      "boundaries": {},
+      "background": {"density": 0.125, "velocity": [0.0, 0.0, 0.0], "pressure": 0.1},
+      "regions": [
+        {"shape": "halfspace", "axis": 1, "below": 0.5,
+         "state": {"density": 1.0, "pressure": 1.0}}
+      ]
+    },
+    {
+      "id": "sod_z_3d",
+      "title": "Sod tube along z",
+      "description": "Sod shock tube aligned with z.",
+      "dimension": 3,
+      "cells": [24, 24, 24],
+      "lengths": [1.0, 1.0, 1.0],
+      "t_end": 0.05,
+      "cfl": 0.4,
+      "limiter": "VanLeer",
+      "gamma": 1.4,
+      "reactive": false,
+      "riemann": false,
+      "boundaries": {},
+      "background": {"density": 0.125, "velocity": [0.0, 0.0, 0.0], "pressure": 0.1},
+      "regions": [
+        {"shape": "halfspace", "axis": 2, "below": 0.5,
+         "state": {"density": 1.0, "pressure": 1.0}}
+      ]
+    },
+    {
+      "id": "explosion_3d",
+      "title": "Spherical explosion",
+      "description": "Spherical high-pressure core expanding into a box.",
+      "dimension": 3,
+      "cells": [24, 24, 24],
+      "lengths": [1.0, 1.0, 1.0],
+      "t_end": 0.05,
+      "cfl": 0.4,
+      "limiter": "VanLeer",
+      "gamma": 1.4,
+      "reactive": false,
+      "riemann": false,
+      "boundaries": {},
+      "background": {"density": 0.125, "velocity": [0.0, 0.0, 0.0], "pressure": 0.1},
+      "regions": [
+        {"shape": "sphere", "center": [0.5, 0.5, 0.5], "radius": 0.2,
+         "state": {"density": 1.0, "pressure": 1.0}}
+      ]
+    },
+    {
+      "id": "ignition_3d",
+      "title": "3D reactive ignition",
+      "description": "High-pressure gas in half of the domain ignites H2/O2.",
+      "dimension": 3,
+      "cells": [24, 24, 24],
+      "lengths": [1.0, 1.0, 1.0],
+      "t_end": 1e-05,
+      "cfl": 0.4,
+      "limiter": "VanLeer",
+      "gamma": 1.4,
+      "reactive": true,
+      "mixture": "h2_o2",
+      "riemann": false,
+      "boundaries": {},
+      "background": {"density": 0.491, "velocity": [0.0, 0.0, 0.0], "pressure": 101325.0},
+      "regions": [
+        {"shape": "halfspace", "axis": 0, "below": 0.5,
+         "state": {"density": 1.0, "pressure": 1000000.0}}
+      ]
+    }
+  ],
+  "templates": [
+    {
+      "id": "uniform",
+      "title": "Uniform state",
+      "description": "Uniform density, pressure and local velocities on any geometry."
+    },
+    {
+      "id": "radial_blast",
+      "title": "Radial blast",
+      "description": "Pressure multiplied by 10 in the inner quarter of the first (radial) coordinate."
+    },
+    {
+      "id": "rotating_equilibrium",
+      "title": "Rotating equilibrium",
+      "description": "Azimuthal velocity Omega*r (Omega*r*sin(theta) in spherical 3D) with p += rho*v^2/2; zero other velocities."
+    }
+  ]
+}

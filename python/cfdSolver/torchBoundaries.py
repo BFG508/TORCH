@@ -1,9 +1,7 @@
-"""Serializable, per-face Euler boundary data shared by Cartesian/metric
-sessions.
-"""
+"""Serializable per-face boundary conditions for every geometry."""
 
 import numpy as np
-from .torchSolver import gamma_calc
+from .torchChemistry import gas_constant, mixture_gamma
 
 TYPES = (
     "outflow",
@@ -15,38 +13,85 @@ TYPES = (
 )
 
 
+def face_keys(dimension):
+    """Logical face names in storage order."""
+    return [a + side for a in "xyz"[:dimension] for side in ("_min", "_max")]
+
+
+def azimuthal_axis(c):
+    """Index of the periodic-capable angular coordinate, or ``None``."""
+    dim, g = c["dimension"], c.get("geometry", "cartesian")
+    if g == "spherical" and dim == 3:
+        return 2
+    if g == "annular" and dim >= 2 or g == "cylindrical" and dim == 3:
+        return 1
+    return None
+
+
+def default_faces(c):
+    """Geometry defaults: outflow, walls at the radial origin and poles,
+    and periodic azimuth on a complete 2*pi domain.
+    """
+    dim = c["dimension"]
+    g = c.get("geometry", "cartesian")
+    origin = list(c.get("origins_xyz", [0.0] * dim))
+    lengths = c["lengths_xyz"]
+    result = [dict(type="outflow") for _ in range(2 * dim)]
+    if g == "cartesian":
+        return result
+    if origin[0] == 0:
+        result[0] = dict(type="wall")
+    if g == "spherical" and dim >= 2:
+        if origin[1] == 0:
+            result[2] = dict(type="wall")
+        if np.isclose(origin[1] + lengths[1], np.pi, rtol=0, atol=1e-14):
+            result[3] = dict(type="wall")
+    azimuth = azimuthal_axis(c)
+    if azimuth is not None and np.isclose(
+        lengths[azimuth], 2 * np.pi, rtol=0, atol=1e-14
+    ):
+        result[2 * azimuth: 2 * azimuth + 2] = [
+            dict(type="periodic"),
+            dict(type="periodic"),
+        ]
+    return result
+
+
 def normalize_faces(c, specification=None, _base=False):
+    """Validate per-face conditions and fill omitted faces.
+
+    ``specification`` may be ``None`` (geometry defaults), a list with
+    one type name per axis (applied to both faces of that axis), a dict
+    keyed by ``x_min``, ``x_max``, ... overriding the defaults, or a
+    complete list of ``2*dimension`` face dicts.
+    """
     dim = c["dimension"]
     if specification is None:
-        result = []
-        for d, name in enumerate(c["boundaries_xyz"]):
-            kind = {
-                "Open": "outflow",
-                "Reflective": "wall",
-                "Periodic": "periodic",
-                "Inflow": "inflow",
-            }[name]
-            low = dict(type=kind)
-            if kind == "inflow":
-                low["primitive"] = list(c["inlet_primitive"])
-            result.extend(
-                [low, dict(type="outflow") if kind == "inflow" else low.copy()]
-            )
+        result = default_faces(c)
     elif isinstance(specification, dict):
-        expected = [a + side for a in "xyz"[:dim] for side in ("_min", "_max")]
+        expected = face_keys(dim)
         if set(specification) - set(expected):
             raise ValueError(
                 "Face keys must use logical x_min,x_max,y_min,..."
             )
-        result = normalize_faces(c, _base=True)
+        result = default_faces(c)
         for i, name in enumerate(expected):
             if name in specification:
                 value = specification[name]
                 result[i] = (
                     dict(type=value) if isinstance(value, str) else dict(value)
                 )
+    elif len(specification) == dim and all(
+        isinstance(v, str) for v in specification
+    ):
+        result = []
+        for name in specification:
+            result.extend([dict(type=name), dict(type=name)])
     else:
-        result = [dict(v) for v in specification]
+        result = [
+            dict(type=v) if isinstance(v, str) else dict(v)
+            for v in specification
+        ]
     if _base:
         return result
     if len(result) != 2 * dim:
@@ -61,7 +106,7 @@ def normalize_faces(c, specification=None, _base=False):
             {"pressure", "backflow"} if kind == "pressure_outlet" else set()
         )
         allowed |= (
-            {"total_pressure", "total_temperature", "gas_constant"}
+            {"total_pressure", "total_temperature", "gas_constant", "one_way"}
             if kind == "stagnation_inlet"
             else set()
         )
@@ -90,6 +135,8 @@ def normalize_faces(c, specification=None, _base=False):
                         "Inlet/backflow velocity must point into the domain"
                     )
                 face[key] = p.tolist()
+        if not isinstance(face.get("one_way", False), bool):
+            raise ValueError("one_way must be true or false")
         if kind == "inflow" and "primitive" not in face:
             raise ValueError("Inflow requires primitive state")
         for key in (
@@ -102,7 +149,14 @@ def normalize_faces(c, specification=None, _base=False):
             )
         ):
             if key == "gas_constant":
-                face.setdefault(key, 287.0)
+                face.setdefault(
+                    key,
+                    float(
+                        gas_constant(face.get("lambda", 1.0), c["chemistry"])
+                    )
+                    if c.get("reactive")
+                    else 287.0,
+                )
             if (
                 key not in face
                 or not np.isscalar(face[key])
@@ -146,20 +200,7 @@ def normalize_faces(c, specification=None, _base=False):
                     )
             if any(f["type"] == "periodic" for f in result[2:4]):
                 raise ValueError("Polar theta cannot be periodic")
-        azimuth = (
-            2
-            if g == "spherical" and dim == 3
-            else (
-                1
-                if (
-                    g == "annular"
-                    and dim >= 2
-                    or g == "cylindrical"
-                    and dim == 3
-                )
-                else None
-            )
-        )
+        azimuth = azimuthal_axis(c)
         if (
             azimuth is not None
             and result[2 * azimuth]["type"] == "periodic"
@@ -173,8 +214,12 @@ def normalize_faces(c, specification=None, _base=False):
     return result
 
 
-def ghost(primitive, gamma, fractions, face, direction, side, reactive):
-    """Build a face state; side=-1 is low and side=+1 is high."""
+def ghost(primitive, gamma, fractions, face, direction, side, chemistry):
+    """Build a face state; side=-1 is low and side=+1 is high.
+
+    ``chemistry`` is ``None`` for an inert gas.
+    """
+    reactive = chemistry is not None
     p = primitive.copy()
     g = np.array(gamma, copy=True)
     qs = [np.array(q, copy=True) for q in fractions]
@@ -183,13 +228,32 @@ def ghost(primitive, gamma, fractions, face, direction, side, reactive):
     if kind == "wall":
         p[normal] *= -1
     elif kind in ("inflow", "stagnation_inlet"):
-        g[...] = gamma_calc(face.get("lambda", 1.0)) if reactive else gamma
+        if reactive:
+            g[...] = mixture_gamma(face.get("lambda", 1.0), chemistry)
         for q, key in zip(qs, ("lambda", "beta")):
             q[...] = face.get(key, 1.0)
         if kind == "inflow":
             p[...] = np.asarray(face["primitive"]).reshape(
                 (-1,) + (1,) * (p.ndim - 1)
             )
+        elif face.get("one_way", False):
+            # Isentropic expansion to the interior pressure, at most
+            # choked; a higher interior pressure shuts the inlet.
+            p0, power = face["total_pressure"], g / (g - 1)
+            closed = primitive[-1] >= p0
+            throat = np.maximum(primitive[-1], p0 * (2 / (g + 1)) ** power)
+            throat = np.minimum(throat, p0)
+            heat = face["gas_constant"] * face["total_temperature"]
+            ratio = (throat / p0) ** (1 / power)
+            p[1:-1] = 0
+            p[normal] = -side * np.sqrt(2 * power * heat * (1 - ratio))
+            p[-1] = throat
+            p[0] = throat / (heat * ratio)
+            wall = primitive.copy()
+            wall[normal] *= -1
+            p = np.where(closed, wall, p)
+            g = np.where(closed, gamma, g)
+            qs = [np.where(closed, old, q) for old, q in zip(fractions, qs)]
         else:
             sound = np.sqrt(gamma * primitive[-1] / primitive[0])
             invariant = -side * primitive[normal] - 2 * sound / (gamma - 1)
@@ -240,7 +304,8 @@ def ghost(primitive, gamma, fractions, face, direction, side, reactive):
             )
             p = np.where(backflow[None], prescribed, p)
             if reactive:
-                g = np.where(backflow, gamma_calc(face.get("lambda", 1.0)), g)
+                new = mixture_gamma(face.get("lambda", 1.0), chemistry)
+                g = np.where(backflow, new, g)
             for q, key in zip(qs, ("lambda", "beta")):
                 q[...] = np.where(backflow, face.get(key, 1.0), q)
     return p, g, qs

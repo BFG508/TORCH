@@ -6,29 +6,31 @@ import uuid
 
 import numpy as np
 
-from cfdSolver import Simulation
-from cfdSolver.torchBoundaries import normalize_faces
+from cfdSolver.torchBoundaries import face_keys, normalize_faces
+from cfdSolver.torchChemistry import mixture_names
+from cfdSolver.torchCase import build_session
 from cfdSolver.torchGeometry import coordinates
-from cfdSolver.torchSolver2D import get_2d_preset
-from cfdSolver.torchSolver3D import PRESETS_3D
-
-PRESETS_2D = (
-    "2d_explosion",
-    "2d_implosion",
-    "2d_riemann_quadrant",
-    "2d_shock_tube",
-    "2d_rde_chamber",
+from cfdSolver.torchPresets import (
+    TEMPLATES,
+    get_preset,
+    preset_names,
 )
+from cfdSolver.torchBoundaries import azimuthal_axis
+
+DEFAULT_PRESETS = {1: "sod_standard", 2: "explosion_2d", 3: "explosion_3d"}
 
 
 def presets(dimension, geometry):
-    """Offer presets appropriate to the selected grid."""
+    """Initial conditions offered for the selected grid."""
+    config = dict(dimension=dimension, geometry=geometry)
+    templates = tuple(
+        t
+        for t in TEMPLATES
+        if t != "rotating_equilibrium" or azimuthal_axis(config) is not None
+    )
     if geometry == "cartesian":
-        return ("Uniform",) + (PRESETS_2D if dimension == 2 else PRESETS_3D)
-    choices = ("Uniform", "Radial blast")
-    if geometry == "annular" and dimension >= 2 or dimension == 3:
-        choices += ("Rotating equilibrium",)
-    return choices
+        return preset_names(dimension) + templates
+    return templates
 
 
 def defaults(dimension=2, geometry="cartesian"):
@@ -48,23 +50,26 @@ def defaults(dimension=2, geometry="cartesian"):
         origins[1] = 0.0 if dimension == 2 else 0.2
         if dimension == 3:
             lengths[2] = 2 * np.pi
-    return dict(
+    result = dict(
         dimension=dimension,
         geometry=geometry,
-        counts=[40, 32] if dimension == 2 else [20, 16, 12],
+        counts={1: [100], 2: [40, 32], 3: [20, 16, 12]}[dimension],
         lengths=lengths,
         origins=origins,
         preset=(
-            ("2d_explosion" if dimension == 2 else "3d_explosion")
+            DEFAULT_PRESETS[dimension]
             if geometry == "cartesian"
-            else "Uniform"
+            else "uniform"
         ),
-        t_end=0.05 if geometry == "cartesian" else 1e-4,
+        t_end=1e-4,
         cfl=0.4,
         gamma=1.4,
         limiter="VanLeer",
+        flux="hllc",
         reactive=False,
         kinetic_model="arrhenius",
+        mixture="h2_o2",
+        chemistry={},
         density=1.0,
         pressure=101325.0,
         velocities=[0.0] * dimension,
@@ -76,128 +81,109 @@ def defaults(dimension=2, geometry="cartesian"):
         adaptive=False,
         amr={},
     )
+    if result["preset"] in preset_names():
+        result.update(preset_defaults(result["preset"]))
+    return result
+
+
+def preset_defaults(name):
+    """Mesh and physics a catalog preset proposes for the setup form."""
+    if name in TEMPLATES:
+        return dict(reactive=False, t_end=1e-4)
+    preset = get_preset(name)
+    return dict(
+        counts=list(preset["cells"]),
+        lengths=list(preset["lengths"]),
+        origins=[0.0] * preset["dimension"],
+        t_end=preset["t_end"],
+        cfl=preset["cfl"],
+        limiter=preset["limiter"],
+        gamma=preset["gamma"],
+        reactive=preset["reactive"],
+        mixture=preset.get("mixture", "h2_o2"),
+    )
+
+
+def _grid(spec):
+    return dict(
+        dimension=spec["dimension"],
+        geometry=spec["geometry"],
+        counts_xyz=list(spec["counts"]),
+        lengths_xyz=list(spec["lengths"]),
+        origins_xyz=list(spec["origins"]),
+    )
 
 
 def face_defaults(spec):
-    """Translate preset and geometry conditions for the face editor."""
-    dim, geometry = spec["dimension"], spec["geometry"]
-    bc = ["Open"] * dim
-    if geometry == "cartesian" and spec["preset"] in PRESETS_2D:
-        p = get_2d_preset(spec["preset"], 4, 4)
-        bc = [
-            "Open" if p[k] == "Transmissive" else p[k]
-            for k in ("bc_x", "bc_y")
-        ]
-    c = dict(
-        dimension=dim,
-        boundaries_xyz=bc,
-        inlet_primitive=[1.0, 0.0, 100.0, 101325.0],
-    )
-    result = normalize_faces(c)
-    if geometry != "cartesian":
-        origins, lengths = spec["origins"], spec["lengths"]
-        if origins[0] == 0:
-            result[0] = dict(type="wall")
-        if geometry == "spherical" and dim >= 2:
-            if origins[1] == 0:
-                result[2] = dict(type="wall")
-            if np.isclose(origins[1] + lengths[1], np.pi):
-                result[3] = dict(type="wall")
-        azimuth = (
-            2
-            if geometry == "spherical" and dim == 3
-            else (
-                1
-                if geometry == "annular"
-                and dim >= 2
-                or (geometry == "cylindrical" and dim == 3)
-                else None
-            )
-        )
-        if azimuth is not None and np.isclose(lengths[azimuth], 2 * np.pi):
-            result[2 * azimuth: 2 * azimuth + 2] = [dict(type="periodic")] * 2
+    """Preset and geometry face conditions plus the user's edits."""
+    grid = _grid(spec)
+    base = None
+    if spec["geometry"] == "cartesian" and spec["preset"] in preset_names():
+        base = dict(get_preset(spec["preset"])["boundaries"])
+    result = normalize_faces(grid, base, _base=True)
     edits = spec.get("face_edits", {})
-    for i, name in enumerate(face_keys(dim)):
+    for i, name in enumerate(face_keys(spec["dimension"])):
         if name in edits:
             result[i] = dict(edits[name])
     return result
 
 
-def face_keys(dimension):
-    return [a + side for a in "xyz"[:dimension] for side in ("_min", "_max")]
-
-
-def create_session(spec):
-    session = _create_uniform(spec)
-    if spec.get("adaptive", False):
-        adaptive = session.to_adaptive(**spec.get("amr", {}))
-        session.close()
-        return adaptive
-    return session
-
-
-def _create_uniform(spec):
-    """Create a session from validated, widget-independent inputs."""
+def case_from_spec(spec):
+    """Translate desktop inputs into a portable TORCH case."""
     dim = spec["dimension"]
-    if dim not in (2, 3):
-        raise ValueError("The session desktop creates 2D or 3D simulations")
     if spec["preset"] not in presets(dim, spec["geometry"]):
-        raise ValueError("Preset does not match the geometry/dimension")
+        raise ValueError("Initial condition does not match the grid")
     counts = list(spec["counts"])
     if len(counts) != dim or any(
         not isinstance(n, int) or n < 2 for n in counts
     ):
         raise ValueError("Enter at least two integer cells per active axis")
-    common = dict(
+    case = dict(
+        format="TORCH case",
+        version=1,
+        cells=counts,
+        lengths=list(spec["lengths"]),
+        origins=list(spec["origins"]),
+        geometry=spec["geometry"],
+        boundaries=dict(zip(face_keys(dim), face_defaults(spec))),
         t_end=spec["t_end"],
         cfl=spec["cfl"],
         gamma=spec["gamma"],
         limiter=spec["limiter"],
+        flux=spec.get("flux", "hllc"),
         reactive=spec["reactive"],
         kinetic_model=spec["kinetic_model"],
-        geometry=spec["geometry"],
-        origins=spec["origins"],
         workers=spec.get("workers", 1),
     )
     if spec["reactive"]:
-        common["lambda_init"] = np.full(counts[::-1], spec["fraction"])
+        if spec["fraction"] != 1:  # a preset may hold burned gas
+            case["lambda"] = spec["fraction"]
+        if spec["mixture"] in mixture_names():
+            case["mixture"] = spec["mixture"]
+        if spec["chemistry"]:
+            case["chemistry"] = dict(spec["chemistry"])
         if spec["kinetic_model"] == "znd":
-            common["beta_init"] = np.full(counts[::-1], spec["beta"])
-    if spec["geometry"] != "cartesian" or spec.get("face_edits"):
-        common["face_boundaries"] = face_defaults(spec)
-    name = spec["preset"]
-    if name not in ("Uniform", "Radial blast", "Rotating equilibrium"):
-        return Simulation.preset(
-            name, counts, lengths=spec["lengths"], **common
+            case["beta"] = spec["beta"]
+    if spec["preset"] in TEMPLATES:
+        if len(spec["velocities"]) != dim:
+            raise ValueError("Enter one local velocity per active axis")
+        case["template"] = dict(
+            name=spec["preset"],
+            density=spec["density"],
+            pressure=spec["pressure"],
+            velocities=list(spec["velocities"]),
+            rotation=spec["rotation"],
         )
-    if len(spec["velocities"]) != dim:
-        raise ValueError("Enter one local velocity per active axis")
-    p = np.empty((dim + 2, *counts[::-1]))
-    p[0], p[-1] = spec["density"], spec["pressure"]
-    for k, value in enumerate(spec["velocities"], 1):
-        p[k] = value
-    r = (
-        spec["origins"][0]
-        + (np.arange(counts[0]) + 0.5) * spec["lengths"][0] / counts[0]
-    )
-    if name == "Radial blast":
-        p[-1] *= np.where(
-            r < spec["origins"][0] + 0.25 * spec["lengths"][0], 10.0, 1.0
-        )
-    if name == "Rotating equilibrium":
-        speed = spec["rotation"] * r
-        p[1:-1] = 0
-        direction = 2
-        if spec["geometry"] == "spherical":
-            theta = (
-                spec["origins"][1]
-                + (np.arange(counts[1]) + 0.5) * spec["lengths"][1] / counts[1]
-            )
-            speed = speed[None, :] * np.sin(theta[:, None])
-            direction = 3
-        p[direction] = speed
-        p[-1] += 0.5 * p[0] * speed**2
-    return Simulation(p, spec["lengths"], **common)
+    else:
+        case["preset"] = spec["preset"]
+    if spec.get("adaptive", False):
+        case["adaptive"] = dict(spec.get("amr", {}))
+    return case
+
+
+def create_session(spec):
+    """Create the session a desktop specification describes."""
+    return build_session(case_from_spec(spec))
 
 
 def new_prefix(folder):
@@ -239,7 +225,14 @@ def config_spec(session):
     """Show saved mesh and physics without rebuilding initial data."""
     c = session.config
     dim = c["dimension"]
-    result = defaults(max(2, dim), c.get("geometry", "cartesian"))
+    result = defaults(dim, c.get("geometry", "cartesian"))
+    gas = c.get("chemistry", {})
+    known = gas.get("mixture", "h2_o2") in mixture_names()
+    chemistry = {
+        k: v
+        for k, v in gas.items()
+        if k != "mixture" and (not known or k == "reaction_cfl" and v > 0)
+    }
     result.update(
         dimension=dim,
         counts=c["counts_xyz"],
@@ -251,12 +244,14 @@ def config_spec(session):
         limiter=c["limiter"],
         reactive=c["reactive"],
         kinetic_model=c["kinetic_model"],
-        preset="Uniform",
+        mixture=gas.get("mixture", "h2_o2") if known else "custom",
+        chemistry=chemistry,
+        flux=c["flux"],
+        preset="uniform",
         workers=session.workers,
         adaptive=hasattr(session, "mesh"),
         amr=c.get("amr", {}),
     )
-    saved_faces = c.get("face_boundaries") or normalize_faces(c)
-    result["face_edits"] = dict(zip(face_keys(dim), saved_faces))
+    result["face_edits"] = dict(zip(face_keys(dim), c["face_boundaries"]))
     result["coordinates"] = coordinates(c)
     return result

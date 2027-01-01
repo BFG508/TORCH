@@ -1,9 +1,15 @@
 function names = torchCoordinates(c)
-% Logical coordinate names; velocity/momentum components use the local basis.
-g='cartesian';if isfield(c,'geometry'),g=c.geometry;end;d=c.dimension;
-if strcmp(g,'cartesian'),names={'x','y','z'};
-elseif strcmp(g,'spherical'),names={'r','theta','phi'};
-elseif strcmp(g,'cylindrical') && d==2,names={'r','z'};
-else,names={'r','theta','z'};end
-names=names(1:d);
+%TORCHCOORDINATES Logical coordinate names; vectors use the same local basis.
+switch c.geometry
+    case 'cartesian'
+        names = {'x', 'y', 'z'};
+    case 'spherical'
+        names = {'r', 'theta', 'phi'};
+    otherwise
+        names = {'r', 'theta', 'z'};
+        if strcmp(c.geometry, 'cylindrical') && c.dimension == 2
+            names = {'r', 'z'};
+        end
+end
+names = names(1:c.dimension);
 end

@@ -1,1 +1,1 @@
-"""Desktop configuration, execution and visualization."""
+"""TORCH desktop: setup model, worker controller and Tk window."""
